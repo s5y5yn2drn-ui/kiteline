@@ -50,6 +50,7 @@ interface DisplayOptions {
   history?: "retained" | "screen";
   events: {
     state: (state: DisplayState) => void;
+    inputChanged?: () => void;
     opened?: (terminal: Terminal) => void;
     title?: (title: string) => void;
     reading?: (value: boolean) => void;
@@ -67,8 +68,9 @@ export class TerminalDisplay {
   private observer: ResizeObserver;
   private queue: Promise<unknown> = Promise.resolve();
   private parsed: Promise<void> = Promise.resolve();
-  private receiveStopped = false;
-  private ready = false;
+  // Stop new frames and input together, while already received output drains unless the display
+  // failed.
+  private stopped = false;
   private disposed = false;
   private snapshotRemaining = 0;
   private consumed = 0;
@@ -89,6 +91,12 @@ export class TerminalDisplay {
   private change(state: DisplayState) {
     this.state = state;
     if (!this.disposed) this.options.events.state(state);
+  }
+  private get ready() {
+    return this.state.status === "ready" && !this.disposed;
+  }
+  get acceptsInput() {
+    return this.ready && !this.stopped;
   }
   private async connect(history: "retained" | "screen") {
     try {
@@ -117,29 +125,30 @@ export class TerminalDisplay {
       this.socket = socket;
       socket.binaryType = "arraybuffer";
       socket.onmessage = (event: MessageEvent<ArrayBuffer | string>) => {
-        if (this.disposed || this.receiveStopped) return;
+        if (this.disposed || this.stopped) return;
         try {
           if (event.data instanceof ArrayBuffer) {
             const data = new Uint8Array(event.data);
             this.queue = this.queue
-              .then(() => {
-                if (!this.ready) return this.output(data);
-                this.parsed = this.output(data).catch((error: unknown) => this.fail(error));
-              })
-              .catch((error: unknown) => this.fail(error));
+              .then(() => this.output(data))
+              .catch(async (error: unknown) => {
+                // A failed submission still waits for earlier writes and their acknowledgements.
+                await this.parsed;
+                this.fail(error);
+              });
           } else {
             const frame = record(JSON.parse(event.data));
             const credit = terminalOutputCost(encoder.encode(event.data).length);
-            const ordered = frame.type !== "input.error" && frame.type !== "error";
+            const countsTowardCredit = frame.type !== "input.error" && frame.type !== "error";
             if (frame.type === "ended" || frame.type === "error") {
-              this.receiveStopped = true;
-              if (this.terminal) this.terminal.options.disableStdin = true;
+              this.stopReceiving();
             }
             this.queue = this.queue
               .then(async () => {
                 await this.parsed;
+                if (this.disposed || this.state.status === "error") return;
                 await this.frame(frame);
-                if (ordered) this.acknowledge(credit);
+                if (countsTowardCredit) this.acknowledge(credit);
               })
               .catch((error: unknown) => this.fail(error));
           }
@@ -147,31 +156,35 @@ export class TerminalDisplay {
           this.fail(error);
         }
       };
-      socket.onerror = () => {
-        if (!this.receiveStopped) this.fail(new Error("Terminal connection failed"));
-      };
-      socket.onclose = () => {
-        if (!this.receiveStopped && !this.disposed) {
-          this.receiveStopped = true;
-          this.ready = false;
-          if (this.terminal) this.terminal.options.disableStdin = true;
-          this.queue = this.queue.then(async () => {
-            await this.parsed;
-            this.change({
-              ...this.state,
-              status: "error",
-              notice: "connectionLost",
-              error: undefined,
-            });
-          });
-        }
-      };
+      socket.onerror = () => this.disconnected(new Error("Terminal connection failed"));
+      socket.onclose = () => this.disconnected();
     } catch (error) {
       if (!this.disposed) this.fail(error);
     }
   }
+  private stopReceiving() {
+    const wasAcceptingInput = this.acceptsInput;
+    this.stopped = true;
+    if (this.terminal) this.terminal.options.disableStdin = true;
+    if (wasAcceptingInput) this.options.events.inputChanged?.();
+  }
+  private disconnected(error?: Error) {
+    if (this.stopped || this.disposed) return;
+    this.stopReceiving();
+    this.queue = this.queue.then(async () => {
+      await this.parsed;
+      if (this.disposed || this.state.status === "error") return;
+      if (error) this.fail(error);
+      else
+        this.change({
+          ...this.state,
+          status: "error",
+          notice: "connectionLost",
+          error: undefined,
+        });
+    });
+  }
   private frame(frame: Record<string, unknown>) {
-    if (this.disposed) return;
     switch (frame.type) {
       case "restore.begin": {
         if (this.terminal) throw new Error("Invalid terminal restoration boundary");
@@ -228,7 +241,8 @@ export class TerminalDisplay {
         this.terminal = terminal;
         const clipboard = terminal.parser.registerOscHandler(52, (body) => {
           // Snapshot and tail bytes replay old requests before the ordered ready frame.
-          if (!this.ready || this.disposed) return true;
+          // Use ready, not acceptsInput: live output received before the stop still drains.
+          if (!this.ready) return true;
           const separator = body.indexOf(";");
           const encoded = body.slice(separator + 1);
           if (separator === -1 || encoded === "?") return true;
@@ -296,10 +310,9 @@ export class TerminalDisplay {
         }
         break;
       case "ready":
-        if (this.receiveStopped) return;
+        if (this.stopped) return;
         if (!this.terminal || this.snapshotRemaining)
           throw new Error("Terminal restoration is incomplete");
-        this.ready = true;
         this.change({ ...this.state, status: "ready" });
         break;
       case "ended":
@@ -337,7 +350,6 @@ export class TerminalDisplay {
     this.reportReading();
   }
   private end(result: Pick<DisplayState, "exitCode" | "missing">) {
-    this.ready = false;
     this.retainScreen();
     this.change({ ...this.state, status: "ended", ...result, notice: undefined, error: undefined });
   }
@@ -346,17 +358,24 @@ export class TerminalDisplay {
     if (this.disposed || this.state.status !== "error") return;
     this.end({ exitCode: null, missing: true });
   }
-  private async output(bytes: Uint8Array) {
+  private output(bytes: Uint8Array) {
     const terminal = this.terminal;
-    if (this.disposed) return;
+    if (this.disposed || this.state.status === "error") return;
     if (!terminal) throw new Error("Missing terminal restoration boundary");
     if (this.snapshotRemaining) {
       if (bytes.length > this.snapshotRemaining)
         throw new Error("Terminal snapshot length mismatch");
       this.snapshotRemaining -= bytes.length;
     }
-    await new Promise<void>((resolve) => terminal.write(bytes, resolve));
-    this.acknowledge(terminalOutputCost(bytes.length));
+    // Keep write's synchronous throw in the queue catch, which waits for earlier parsed writes.
+    let written!: () => void;
+    const parsed = new Promise<void>((resolve) => {
+      written = resolve;
+    });
+    terminal.write(bytes, written);
+    this.parsed = parsed
+      .then(() => this.acknowledge(terminalOutputCost(bytes.length)))
+      .catch((error: unknown) => this.fail(error));
   }
   private acknowledge(credit: number) {
     this.consumed += credit;
@@ -406,7 +425,7 @@ export class TerminalDisplay {
     this.syncViewportAndInput();
   }
   paste(text: string) {
-    if (!this.ready || this.terminal?.options.disableStdin || !this.meta) return;
+    if (!this.acceptsInput || this.terminal?.options.disableStdin || !this.meta) return;
     this.releaseModifiers();
     const encoder = new TextEncoder();
     if (
@@ -454,14 +473,7 @@ export class TerminalDisplay {
   syncViewportAndInput() {
     this.reportReading();
     const socket = this.socket;
-    if (
-      !this.ready ||
-      this.receiveStopped ||
-      !this.terminal ||
-      this.disposed ||
-      socket?.readyState !== WebSocket.OPEN
-    )
-      return;
+    if (!this.acceptsInput || !this.terminal || socket?.readyState !== WebSocket.OPEN) return;
     const bounds = this.options.host.getBoundingClientRect();
     if (!bounds.width || !bounds.height) return;
     let size = this.fitAddon.proposeDimensions();
@@ -498,8 +510,7 @@ export class TerminalDisplay {
   };
   private fail(error: unknown) {
     if (this.disposed) return;
-    this.receiveStopped = true;
-    this.ready = false;
+    this.stopped = true;
     if (this.terminal) this.terminal.options.disableStdin = true;
     this.socket?.close();
     this.cancelChannel();
@@ -518,7 +529,6 @@ export class TerminalDisplay {
   }
   dispose() {
     this.disposed = true;
-    this.ready = false;
     this.abort.abort();
     this.observer.disconnect();
     window.removeEventListener("kiteline:viewport", this.viewportChanged);

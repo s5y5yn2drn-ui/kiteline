@@ -38,7 +38,16 @@ test.each([
       rows,
       historyLines: 100,
     },
-    { output: () => {}, resize: () => {}, dead: () => {}, fault: (error) => faults.push(error) },
+    {
+      output: () => {},
+      resize: () => {},
+      restore: (captured) => {
+        model.resize(captured.cols, captured.rows);
+        model.output(Buffer.from(captured.data));
+      },
+      dead: () => {},
+      fault: (error) => faults.push(error),
+    },
     3000,
   );
   const model = new Model(
@@ -69,9 +78,7 @@ test.each([
       )
       .toEqual({ state: expectedState, lines: [firstLine, "READY", lastLine] });
 
-    const captured = await control.capture();
-    model.resize(captured.cols, captured.rows);
-    model.output(Buffer.from(captured.data));
+    await control.capture();
     expect(await model.observe({ attrs: true }, true)).toMatchObject({
       cols,
       rows,

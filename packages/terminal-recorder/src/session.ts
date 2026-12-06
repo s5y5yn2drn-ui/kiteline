@@ -52,11 +52,15 @@ export class RecordedSession {
     this.control = new Control(
       options,
       {
-        output: (data) => {
-          if (this.initialized) this.model.output(data);
-        },
-        resize: (cols, rows) => {
-          if (this.initialized) this.model.resize(cols, rows);
+        output: (data) => this.model.output(data),
+        resize: (cols, rows) => this.model.resize(cols, rows),
+        restore: (snapshot) => {
+          this.model.resize(snapshot.cols, snapshot.rows);
+          this.model.output(Buffer.from(snapshot.data));
+          // Keep synthetic restore silent and separate it from the next real output batch.
+          void this.model.ordered(() => {
+            this.initialized = true;
+          });
         },
         dead: (code) => this.finish(code),
         fault: (error) => this.fault(error),
@@ -91,11 +95,10 @@ export class RecordedSession {
       await this.control.command(`delete-buffer -b ${webInputBuffer}`).catch((error: unknown) => {
         if (!isMissingInputBuffer(error)) throw error;
       });
-      const snapshot = await this.control.capture();
-      this.model.resize(snapshot.cols, snapshot.rows);
-      this.model.output(Buffer.from(snapshot.data));
+      await this.control.capture();
       await this.model.checkpointNow();
-      this.initialized = true;
+      if (this.failed || this.ended)
+        throw new AppError("recording_unavailable", "Terminal ended or recording interrupted");
       this.emit({
         type: "program.status",
         sessionId: this.options.sessionId,

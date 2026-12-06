@@ -4,8 +4,10 @@ import { once } from "node:events";
 import { setImmediate } from "node:timers/promises";
 import { appVersion } from "@kiteline/shared/protocol";
 import { createApiClient } from "@kiteline/shared/protocol/client";
-import { api, cancelChannel, openChannel, rpc } from "../src/lib/api";
+import { api, cancelChannel, openChannel, rpc, rpcReply } from "../src/lib/api";
 import { cursorRpc } from "../src/lib/cursors";
+import { uploadFile } from "../src/files/content";
+import { observeServerVersion, webCompatible } from "../src/lib/release";
 
 test("HTTP failure sources keep retryable reads separate from unknown writes", async () => {
   const reply = {
@@ -317,6 +319,172 @@ test("a cancelled cursor read releases a cursor returned after cancellation", as
         params: { kind: "directory", id: "late" },
       }),
     );
+  } finally {
+    fetch.mockRestore();
+  }
+});
+
+test.each(["request", "upload"] as const)(
+  "%s observes response versions and reports only valid HTTP 401 errors as unauthenticated",
+  async (transport) => {
+    const browser = new EventTarget();
+    vi.stubGlobal("window", browser);
+    const unauthenticated = vi.fn();
+    browser.addEventListener("kiteline:unauthenticated", unauthenticated);
+    let body: unknown;
+    let status = 200;
+    const version = `${appVersion}-other`;
+    const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (_path, options) => {
+      if (options?.method === "POST") return Response.json({ channelId: "upload-channel" });
+      if (options?.method === "DELETE") return Response.json({ found: true });
+      return Response.json(body, { status, headers: { "x-kiteline-version": version } });
+    });
+    vi.stubGlobal(
+      "XMLHttpRequest",
+      class {
+        response = body;
+        status = status;
+        upload = {};
+        onload?: () => void;
+        open() {}
+        getResponseHeader(name: string) {
+          expect(name).toBe("x-kiteline-version");
+          return version;
+        }
+        send() {
+          queueMicrotask(() => this.onload!());
+        }
+      },
+    );
+    const perform = () =>
+      transport === "request"
+        ? api("/observe")
+        : uploadFile(
+            { deviceId: "device", workspaceId: "workspace", path: "a.txt" },
+            new File(["next"], "a.txt"),
+            undefined,
+            new AbortController().signal,
+            vi.fn(),
+            vi.fn(),
+          );
+    try {
+      for (const row of [
+        {
+          status: 200,
+          body: { outcome: "succeeded", result: { path: "a.txt", size: 4 } },
+          code: undefined,
+          retryable: undefined,
+          unauthenticatedCalls: 0,
+        },
+        {
+          status: 401,
+          body: { error: { code: "unauthenticated", message: "Rejected" } },
+          code: "unauthenticated",
+          retryable: false,
+          unauthenticatedCalls: 1,
+        },
+        {
+          status: 502,
+          body: { error: { code: "io_error", message: "Rejected" } },
+          code: "io_error",
+          retryable: true,
+          unauthenticatedCalls: 0,
+        },
+        {
+          status: 503,
+          body: { error: { code: "io_error", message: "Rejected" } },
+          code: "io_error",
+          retryable: true,
+          unauthenticatedCalls: 0,
+        },
+        {
+          status: 504,
+          body: { error: { code: "io_error", message: "Rejected" } },
+          code: "io_error",
+          retryable: true,
+          unauthenticatedCalls: 0,
+        },
+      ]) {
+        unauthenticated.mockClear();
+        status = row.status;
+        body = row.body;
+        observeServerVersion(appVersion);
+        if (row.code === undefined) await expect(perform()).resolves.toBeDefined();
+        else
+          await expect(perform()).rejects.toMatchObject({
+            code: row.code,
+            outcome: undefined,
+            result: undefined,
+            retryable: row.retryable,
+          });
+        expect(webCompatible()).toBe(false);
+        expect(unauthenticated).toHaveBeenCalledTimes(row.unauthenticatedCalls);
+      }
+      unauthenticated.mockClear();
+      observeServerVersion(appVersion);
+      status = 401;
+      body = { error: { code: "unauthenticated", message: 1 } };
+      await perform().catch(() => {});
+      expect(webCompatible()).toBe(false);
+      expect(unauthenticated).not.toHaveBeenCalled();
+    } finally {
+      observeServerVersion(appVersion);
+      fetch.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  },
+);
+
+test.each([
+  ["a missing envelope", null],
+  ["a non-object envelope", "unexpected"],
+  ["a missing outcome", {}],
+  ["an invalid outcome", { outcome: "unexpected", error: { code: "io_error", message: "" } }],
+  ["a missing failure error", { outcome: "failed" }],
+  ["an incomplete partial error", { outcome: "partial", error: { code: "io_error" } }],
+  ["an invalid unknown error", { outcome: "unknown", error: { code: 1, message: "" } }],
+])("RPC calls classify %s by the method's response-loss policy", async (_name, body) => {
+  const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json(body));
+  try {
+    for (const call of [
+      () => rpc("d", "sessions.list", { workspaceId: "w" }),
+      () => rpcReply("d", "read", ["sessions.list", { workspaceId: "w" }]),
+    ])
+      await expect(call()).rejects.toMatchObject({
+        code: "io_error",
+        outcome: "failed",
+        message: "The RPC reply is incomplete",
+        retryable: false,
+      });
+    for (const call of [
+      () => rpc("d", "sessions.resize", { workspaceId: "w", sessionId: "s", cols: 80, rows: 24 }),
+      () =>
+        rpcReply("d", "write", [
+          "sessions.resize",
+          { workspaceId: "w", sessionId: "s", cols: 80, rows: 24 },
+        ]),
+    ])
+      await expect(call()).rejects.toMatchObject({
+        code: "io_error",
+        outcome: "unknown",
+        message: "The RPC reply is incomplete",
+        retryable: false,
+      });
+  } finally {
+    fetch.mockRestore();
+  }
+});
+
+test("RPC envelope validation leaves a succeeded result to the caller", async () => {
+  const reply = { outcome: "succeeded" };
+  const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json(reply));
+  try {
+    await expect(
+      rpcReply("d", "write", [
+        "sessions.resize",
+        { workspaceId: "w", sessionId: "s", cols: 80, rows: 24 },
+      ]),
+    ).resolves.toEqual(reply);
   } finally {
     fetch.mockRestore();
   }

@@ -38,6 +38,7 @@ RPC、文件写入和本机 IPC 返回 `Reply`，字段定义见 `packages/share
 - 文件写入在 server 开始发送 `end` 后、尚未收到 agent 的 `result` 时通道失败；开始发送之前失败为 `failed`。收到 `result` 时保留其中的 `Reply`。
 - recorder 请求超时；recorder 退出时尚未结束的请求也是结果未确认，但 `snapshot` 和 `wait` 以 `failed` 结束。
 - HTTP RPC 没有收到可解析的响应（网络中断、反向代理返回非 JSON 错误页）时，`rpcTraits.responseLoss` 为 `unknown` 的方法记为 `io_error` 和 `unknown`。其他非 GET、非 HEAD 请求也按此处理；打开数据通道的 POST 仅预约通道，不按此处理。本机命令行还要求请求已经触发 `finish`，发送前失败保留原传输错误。
+- 文件写入收到 2xx 但回执不完整时，记为 `io_error` 和 `unknown`；HTTP RPC 收到的回复信封不完整时，`rpcTraits.responseLoss` 为 `unknown` 的方法记为 `io_error` 和 `unknown`，其他方法记为 `io_error` 和 `failed`。判定见 [`client.ts`](../../packages/shared/src/protocol/client.ts)。
 
 **不自动重放。** server、agent、工作台和命令行都不会自动重发写请求：结果为 `failed` 或 `unknown` 时不重发，连接恢复后也不补发。正确的处理是先重新读取实际状态，再由拥有者决定是否重试。读取请求可以重试：工作台把读取遇到的网络错误和 502、503、504，以及 server 在转发前以 502、503、504 拒绝的请求，标为可重试（`ApiError.retryable`）。
 
@@ -174,7 +175,7 @@ Web owner 在 `POST /api/credentials` 提交 `{name, deviceIds, expiresAt}`，�
 | `request.progress`                              | 发起请求的登录           |
 | `channel.failed`                                | 发起文件读取的登录       |
 
-连接关闭后，工作台等待 1.5 秒，读取 `/api/session` 和设备列表后重新连接；这两次读取失败时，3 秒后再试（`packages/web/src/devices/use-browser-control-connection.ts`）。重连和页面恢复时同步尚待处理的终端报告，其他断线期间的事件不补发。
+连接关闭后，工作台等待 1.5 秒，读取设备列表后重新连接；读取失败时，3 秒后再试（`packages/web/src/devices/use-browser-control-connection.ts`）。重连和页面恢复时同步尚待处理的终端报告，其他断线期间的事件不补发。
 
 ### 在线终端报告
 

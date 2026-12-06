@@ -299,7 +299,7 @@ export const zhCN = {
     io_error: "操作未能完成。",
     command_failed: "命令执行失败。",
     recording_unavailable: "终端记录器不可用。",
-    unknown: "结果未确认。",
+    unknown: "结果未确认，操作可能已生效。请先检查当前状态，再决定是否重试。",
     partial: "操作部分完成。",
   },
   status: {
@@ -700,7 +700,6 @@ export const zhCN = {
     saveClose: "保存并关闭",
     awaitingUpload: "等待设备完成",
     uploaded: "已上传",
-    checkTarget: "先核对目标文件，再决定后续操作。",
     cancelUpload: "取消上传",
     openContainingDirectory: "打开所在目录",
     directoryFile: "文件：{{path}}",
@@ -715,7 +714,8 @@ export const zhCN = {
     downloadSelected: "下载所选文件",
     copySelected: "复制所选",
     moveSelected: "移动所选",
-    deleteSelected: "永久删除所选内容，不提供恢复。",
+    deleteSelected:
+      "永久删除所选内容，不提供恢复。所选项中的目录会连同内容一起删除，包括挂载在其中的其他文件系统里的数据；挂载点可能保留。",
     list: "文件列表",
     fileContent: "文件内容",
     renamed: "已重命名",
@@ -754,7 +754,6 @@ export const zhCN = {
     uploadTarget: "上传目标 {{name}}",
     completedItems_one: "已处理 {{count, number}} 项（含文件夹）",
     completedItems_other: "已处理 {{count, number}} 项（含文件夹）",
-    deleteSelectedMounted: "永久删除所选内容及目录内挂载的共用数据？挂载点可能保留。",
     imageDecodeFailed: "图片解码失败，可下载原文件",
   },
   git: {

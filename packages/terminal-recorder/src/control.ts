@@ -26,22 +26,37 @@ interface Pending {
   resolve: (result: string[]) => void;
   reject: (error: Error) => void;
   cancel: () => void;
+  // Marks a capture-group member, whose reply is delivered while its line is handled, before later
+  // pane events. tmux skips the rest of a group after a failure, so a failed member faults Control.
+  // Its block is kept until the fault, so dispose rejects it too.
+  groupReply?: (lines: string[]) => void;
+}
+interface CapturedScreen {
+  cols: number;
+  rows: number;
+  data: string;
 }
 interface ControlEvents {
   output: (data: Buffer) => void;
   resize: (cols: number, rows: number) => void;
+  restore: (screen: CapturedScreen) => void;
   dead: (code: number | null) => void;
   fault: (error: Error) => void;
 }
-function decodeOutput(value: Buffer) {
+export function decodeOutput(value: Buffer) {
   const backslashByte = 0x5c;
   const result = Buffer.allocUnsafe(value.length);
   let length = 0;
   for (let index = 0; index < value.length; index++) {
     if (value[index] === backslashByte) {
-      const digits = value.subarray(index + 1, index + 4).toString("ascii");
-      if (!/^[0-7]{3}$/.test(digits)) throw new Error("Invalid tmux output escape");
-      result[length++] = Number.parseInt(digits, 8);
+      if (index + 3 >= value.length) throw new Error("Invalid tmux output escape");
+      // tmux writes a single byte as three octal digits, from 000 through 377.
+      const first = value[index + 1]!;
+      const second = value[index + 2]!;
+      const third = value[index + 3]!;
+      if (first < 48 || first > 51 || second < 48 || second > 55 || third < 48 || third > 55)
+        throw new Error("Invalid tmux output escape");
+      result[length++] = ((first - 48) << 6) | ((second - 48) << 3) | (third - 48);
       index += 3;
     } else result[length++] = value[index]!;
   }
@@ -58,6 +73,9 @@ export class Control {
   private disposed = false;
   private stderr = new BytePrefix(8192);
   private initializing = true;
+  // Pane events before the capture reply are already in the captured screen; later ones must
+  // reach the model.
+  private captured: boolean;
   private initialDeath?: number | null;
   identity?: TerminalIdentity;
   paused = false;
@@ -120,7 +138,9 @@ export class Control {
     private options: TerminalSource,
     private events: ControlEvents,
     private timeout: number,
-  ) {}
+  ) {
+    this.captured = options.type === "create";
+  }
 
   start() {
     return (this.starting ??= this.initialize().catch((error: unknown) => {
@@ -248,48 +268,64 @@ export class Control {
     if (this.initialDeath !== undefined) this.events.dead(this.initialDeath);
     return this.identity;
   }
-  async capture() {
+  async capture(): Promise<void> {
+    if (this.disposed) throw new AppError("recording_unavailable", "Recording interrupted");
     const pane = this.identity!.paneId;
-    const format = await this.command(
-      `display-message -p -t ${pane} '#{pane_width} #{pane_height} #{alternate_on} #{cursor_x} #{cursor_y} #{cursor_flag} #{keypad_cursor_flag}'`,
+    let fields: number[] = [];
+    const state = this.expect((format) => {
+      const values = format[0]?.split(" ").map(Number);
+      if (!values || values.length !== 7 || values.some((value) => !Number.isSafeInteger(value)))
+        throw new AppError("io_error", "Could not read the existing terminal screen");
+      fields = values;
+    });
+    const screen = this.expect((lines) => {
+      const [cols, rows, alternate, cursorX, cursorY, cursorVisible, applicationCursor] = fields;
+      const resetTerminal = "\x1bc";
+      const restoreBuffer = alternate ? "\x1b[?1049h" : "";
+      const disableWrapping = "\x1b[?7l";
+      // Position each row directly, including the last row, so recovery cannot scroll it away.
+      const restoreRows = lines
+        .slice(0, rows)
+        .map((line, index) => `\x1b[${index + 1};1H${line}\x1b[0m`)
+        .join("");
+      const enableWrapping = "\x1b[?7h";
+      const restoreCursor = `\x1b[${cursorY! + 1};${cursorX! + 1}H`;
+      const restoreCursorVisibility = `\x1b[?25${cursorVisible ? "h" : "l"}`;
+      const restoreCursorKeys = `\x1b[?1${applicationCursor ? "h" : "l"}`;
+      // Restore before readLines delivers notifications following this reply in the same chunk.
+      this.events.restore({
+        cols: cols!,
+        rows: rows!,
+        data:
+          resetTerminal +
+          restoreBuffer +
+          disableWrapping +
+          restoreRows +
+          enableWrapping +
+          restoreCursor +
+          restoreCursorVisibility +
+          restoreCursorKeys,
+      });
+      this.captured = true;
+    });
+    const completed = Promise.all([state, screen]);
+    this.stdin!.write(
+      `display-message -p -t ${pane} '#{pane_width} #{pane_height} #{alternate_on} #{cursor_x} #{cursor_y} #{cursor_flag} #{keypad_cursor_flag}' ; ` +
+        `capture-pane -p -e -t ${pane}\n`,
     );
-    const fields = format[0]?.split(" ").map(Number);
-    if (!fields || fields.length !== 7 || fields.some((value) => !Number.isSafeInteger(value)))
-      throw new AppError("io_error", "Could not read the existing terminal screen");
-    const [cols, rows, alternate, cursorX, cursorY, cursorVisible, applicationCursor] = fields;
-    const lines = await this.command(`capture-pane -p -e -t ${pane}`);
-    const resetTerminal = "\x1bc";
-    const restoreBuffer = alternate ? "\x1b[?1049h" : "";
-    const disableWrapping = "\x1b[?7l";
-    // Position each row directly, including the last row, so recovery cannot scroll it away.
-    const restoreRows = lines
-      .slice(0, rows)
-      .map((line, index) => `\x1b[${index + 1};1H${line}\x1b[0m`)
-      .join("");
-    const enableWrapping = "\x1b[?7h";
-    const restoreCursor = `\x1b[${cursorY! + 1};${cursorX! + 1}H`;
-    const restoreCursorVisibility = `\x1b[?25${cursorVisible ? "h" : "l"}`;
-    const restoreCursorKeys = `\x1b[?1${applicationCursor ? "h" : "l"}`;
-    return {
-      cols: cols!,
-      rows: rows!,
-      data:
-        resetTerminal +
-        restoreBuffer +
-        disableWrapping +
-        restoreRows +
-        enableWrapping +
-        restoreCursor +
-        restoreCursorVisibility +
-        restoreCursorKeys,
-    };
+    await completed;
   }
-  private expect() {
+  private expect(groupReply?: (lines: string[]) => void) {
     return new Promise<string[]>((resolve, reject) => {
       const cancel = this.schedule(() =>
         this.fail(new AppError("timeout", "tmux control command timed out")),
       );
-      this.pending.push({ resolve, reject, cancel });
+      this.pending.push({
+        resolve,
+        reject,
+        cancel,
+        groupReply,
+      });
     });
   }
   command(value: string) {
@@ -332,10 +368,16 @@ export class Control {
     if (this.block) {
       const block = this.block;
       if (text === `%end ${block.guard}` || text === `%error ${block.guard}`) {
+        const error = text.startsWith("%error ")
+          ? new AppError("command_failed", block.lines.join("\n"))
+          : undefined;
+        if (block.pending.groupReply) {
+          if (error) throw error;
+          block.pending.groupReply(block.lines);
+        }
         this.block = undefined;
         block.pending.cancel();
-        if (text.startsWith("%error "))
-          block.pending.reject(new AppError("command_failed", block.lines.join("\n")));
+        if (error) block.pending.reject(error);
         else block.pending.resolve(block.lines);
       } else {
         block.bytes += line.length;
@@ -356,7 +398,8 @@ export class Control {
     if (output) {
       if (this.identity && output[1] !== this.identity.paneId)
         throw new Error("An unexpected pane appeared in the managed terminal");
-      this.events.output(decodeOutput(line.subarray(output[0].length)));
+      const data = decodeOutput(line.subarray(output[0].length));
+      if (this.captured) this.events.output(data);
       return;
     }
     if (text.startsWith("%layout-change ")) {
@@ -371,7 +414,7 @@ export class Control {
             `%${layout.paneNumber}` !== this.identity.paneId))
       )
         throw new Error("Managed terminal layout changed");
-      this.events.resize(Number(layout.cols), Number(layout.rows));
+      if (this.captured) this.events.resize(Number(layout.cols), Number(layout.rows));
       return;
     }
     if (text.startsWith("%subscription-changed life ")) {

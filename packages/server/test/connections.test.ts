@@ -26,6 +26,39 @@ async function fixture() {
   return base;
 }
 
+test("RPC preserves UTF-8 parameters at the envelope limit and rejects an extra byte", async () => {
+  const f = await fixture();
+  const peer = await f.device();
+  const login = f.store.createLogin(60_000);
+  const message = {
+    type: "rpc.request",
+    id: "envelope-limit",
+    method: "files.inspect",
+    params: { workspaceId: "work", path: "文🙂.txt", padding: "" },
+  };
+  const remaining = limits.controlMessageBytes - Buffer.byteLength(JSON.stringify(message));
+  message.params.padding = "界".repeat(Math.floor(remaining / 3)) + "x".repeat(remaining % 3);
+  expect(Buffer.byteLength(JSON.stringify(message))).toBe(limits.controlMessageBytes);
+  expect(() =>
+    f.app.connections.rpc(peer.deviceId, login, message.id, message.method, {
+      ...message.params,
+      padding: message.params.padding + "x",
+    }),
+  ).toThrow("Request exceeds the size limit");
+  const pending = f.app.connections.rpc(
+    peer.deviceId,
+    login,
+    message.id,
+    message.method,
+    message.params,
+  );
+  await expect.poll(() => peer.messages.some((item) => item.id === message.id)).toBe(true);
+  expect(peer.messages.find((item) => item.id === message.id)).toEqual(message);
+  const reply = { id: message.id, outcome: "succeeded", result: {} };
+  peer.socket.send(JSON.stringify({ type: "rpc.result", reply }));
+  expect(await pending).toEqual(reply);
+});
+
 test("last connected records successful hello, not metadata updates or disconnect", async () => {
   const f = await fixture();
   const peer = await f.device();
@@ -721,7 +754,18 @@ test("oversized browser report is dropped without disconnecting the device; malf
   event.notice.body = "x".repeat(
     limits.controlMessageBytes - Buffer.byteLength(JSON.stringify(event)),
   );
+  expect(Buffer.byteLength(JSON.stringify(event))).toBe(limits.controlMessageBytes);
+  await expect.poll(() => received.some((message) => message.type === "notices.reset")).toBe(true);
   peer.socket.send(JSON.stringify(event));
+  const processed = once(peer.socket, "pong");
+  peer.socket.ping();
+  await processed;
+  const synced = once(socket, "pong");
+  socket.send(JSON.stringify({ type: "notices.sync" }));
+  socket.ping();
+  await synced;
+  expect(received.filter((message) => message.type === "notices.reset")).toHaveLength(2);
+  expect(received.filter((message) => message.type === "terminal.notice")).toEqual([]);
   peer.socket.send(
     JSON.stringify({ ...event, notice: { title: "", body: "after oversized", state: "blocked" } }),
   );
