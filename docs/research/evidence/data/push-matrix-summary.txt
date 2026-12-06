@@ -1,0 +1,66 @@
+## 223: cell = rc/stdout(E|N)/received(-|o|f|of)/bogus(U=no-upstream,T=triangular,N=nothing,C=contacted)
+upstream=no autoSetupRemote=no
+pd\(pr,rs) | none,none | none,push | none,mirror | pD=fork,none | pD=fork,push | pD=fork,mirror | pD=origin,none | pD=origin,push | pD=origin,mirror | bPR=fork,none | bPR=fork,push | bPR=fork,mirror
+unset | 128/E/-/U | 0/N/o/C | 0/N/o/C | 0/N/f/C | 0/N/f/C | 0/N/f/C | 128/E/-/U | 0/N/o/C | 0/N/o/C | 0/N/f/C | 0/N/f/C | 0/N/f/C
+simple | 128/E/-/U | 0/N/o/C | 0/N/o/C | 0/N/f/C | 0/N/f/C | 0/N/f/C | 128/E/-/U | 0/N/o/C | 0/N/o/C | 0/N/f/C | 0/N/f/C | 0/N/f/C
+upstream | 128/E/-/U | 0/N/o/C | 0/N/o/C | 128/E/-/U | 0/N/f/C | 0/N/f/C | 128/E/-/U | 0/N/o/C | 0/N/o/C | 128/E/-/U | 0/N/f/C | 0/N/f/C
+current | 0/N/o/C | 0/N/o/C | 0/N/o/C | 0/N/f/C | 0/N/f/C | 0/N/f/C | 0/N/o/C | 0/N/o/C | 0/N/o/C | 0/N/f/C | 0/N/f/C | 0/N/f/C
+matching | 0/N/-/C | 0/N/o/C | 0/N/o/C | 0/N/-/C | 0/N/f/C | 0/N/f/C | 0/N/-/C | 0/N/o/C | 0/N/o/C | 0/N/-/C | 0/N/f/C | 0/N/f/C
+nothing | 128/E/-/N | 0/N/o/C | 0/N/o/C | 128/E/-/N | 0/N/f/C | 0/N/f/C | 128/E/-/N | 0/N/o/C | 0/N/o/C | 128/E/-/N | 0/N/f/C | 0/N/f/C
+upstream=no autoSetupRemote=yes
+pd\(pr,rs) | none,none | none,push | none,mirror | pD=fork,none | pD=fork,push | pD=fork,mirror | pD=origin,none | pD=origin,push | pD=origin,mirror | bPR=fork,none | bPR=fork,push | bPR=fork,mirror
+unset | 128/E/-/U | 0/N/o/C | 0/N/o/C | 0/N/f/C | 0/N/f/C | 0/N/f/C | 128/E/-/U | 0/N/o/C | 0/N/o/C | 0/N/f/C | 0/N/f/C | 0/N/f/C
+simple | 128/E/-/U | 0/N/o/C | 0/N/o/C | 0/N/f/C | 0/N/f/C | 0/N/f/C | 128/E/-/U | 0/N/o/C | 0/N/o/C | 0/N/f/C | 0/N/f/C | 0/N/f/C
+upstream | 128/E/-/U | 0/N/o/C | 0/N/o/C | 128/E/-/U | 0/N/f/C | 0/N/f/C | 128/E/-/U | 0/N/o/C | 0/N/o/C | 128/E/-/U | 0/N/f/C | 0/N/f/C
+current | 0/N/o/C | 0/N/o/C | 0/N/o/C | 0/N/f/C | 0/N/f/C | 0/N/f/C | 0/N/o/C | 0/N/o/C | 0/N/o/C | 0/N/f/C | 0/N/f/C | 0/N/f/C
+matching | 0/N/-/C | 0/N/o/C | 0/N/o/C | 0/N/-/C | 0/N/f/C | 0/N/f/C | 0/N/-/C | 0/N/o/C | 0/N/o/C | 0/N/-/C | 0/N/f/C | 0/N/f/C
+nothing | 128/E/-/N | 0/N/o/C | 0/N/o/C | 128/E/-/N | 0/N/f/C | 0/N/f/C | 128/E/-/N | 0/N/o/C | 0/N/o/C | 128/E/-/N | 0/N/f/C | 0/N/f/C
+upstream=yes autoSetupRemote=no
+pd\(pr,rs) | none,none | none,push | none,mirror | pD=fork,none | pD=fork,push | pD=fork,mirror | pD=origin,none | pD=origin,push | pD=origin,mirror | bPR=fork,none | bPR=fork,push | bPR=fork,mirror
+unset | 0/N/o/C | 0/N/o/C | 0/N/o/C | 0/N/f/C | 0/N/f/C | 0/N/f/C | 0/N/o/C | 0/N/o/C | 0/N/o/C | 0/N/f/C | 0/N/f/C | 0/N/f/C
+simple | 0/N/o/C | 0/N/o/C | 0/N/o/C | 0/N/f/C | 0/N/f/C | 0/N/f/C | 0/N/o/C | 0/N/o/C | 0/N/o/C | 0/N/f/C | 0/N/f/C | 0/N/f/C
+upstream | 0/N/o/C | 0/N/o/C | 0/N/o/C | 128/E/-/T | 0/N/f/C | 0/N/f/C | 0/N/o/C | 0/N/o/C | 0/N/o/C | 128/E/-/T | 0/N/f/C | 0/N/f/C
+current | 0/N/o/C | 0/N/o/C | 0/N/o/C | 0/N/f/C | 0/N/f/C | 0/N/f/C | 0/N/o/C | 0/N/o/C | 0/N/o/C | 0/N/f/C | 0/N/f/C | 0/N/f/C
+matching | 0/N/-/C | 0/N/o/C | 0/N/o/C | 0/N/-/C | 0/N/f/C | 0/N/f/C | 0/N/-/C | 0/N/o/C | 0/N/o/C | 0/N/-/C | 0/N/f/C | 0/N/f/C
+nothing | 128/E/-/N | 0/N/o/C | 0/N/o/C | 128/E/-/N | 0/N/f/C | 0/N/f/C | 128/E/-/N | 0/N/o/C | 0/N/o/C | 128/E/-/N | 0/N/f/C | 0/N/f/C
+upstream=yes autoSetupRemote=yes
+pd\(pr,rs) | none,none | none,push | none,mirror | pD=fork,none | pD=fork,push | pD=fork,mirror | pD=origin,none | pD=origin,push | pD=origin,mirror | bPR=fork,none | bPR=fork,push | bPR=fork,mirror
+unset | 0/N/o/C | 0/N/o/C | 0/N/o/C | 0/N/f/C | 0/N/f/C | 0/N/f/C | 0/N/o/C | 0/N/o/C | 0/N/o/C | 0/N/f/C | 0/N/f/C | 0/N/f/C
+simple | 0/N/o/C | 0/N/o/C | 0/N/o/C | 0/N/f/C | 0/N/f/C | 0/N/f/C | 0/N/o/C | 0/N/o/C | 0/N/o/C | 0/N/f/C | 0/N/f/C | 0/N/f/C
+upstream | 0/N/o/C | 0/N/o/C | 0/N/o/C | 128/E/-/T | 0/N/f/C | 0/N/f/C | 0/N/o/C | 0/N/o/C | 0/N/o/C | 128/E/-/T | 0/N/f/C | 0/N/f/C
+current | 0/N/o/C | 0/N/o/C | 0/N/o/C | 0/N/f/C | 0/N/f/C | 0/N/f/C | 0/N/o/C | 0/N/o/C | 0/N/o/C | 0/N/f/C | 0/N/f/C | 0/N/f/C
+matching | 0/N/-/C | 0/N/o/C | 0/N/o/C | 0/N/-/C | 0/N/f/C | 0/N/f/C | 0/N/-/C | 0/N/o/C | 0/N/o/C | 0/N/-/C | 0/N/f/C | 0/N/f/C
+nothing | 128/E/-/N | 0/N/o/C | 0/N/o/C | 128/E/-/N | 0/N/f/C | 0/N/f/C | 128/E/-/N | 0/N/o/C | 0/N/o/C | 128/E/-/N | 0/N/f/C | 0/N/f/C
+## 243: cell = rc/stdout(E|N)/received(-|o|f|of)/bogus(U=no-upstream,T=triangular,N=nothing,C=contacted)
+upstream=no autoSetupRemote=no
+pd\(pr,rs) | none,none | none,push | none,mirror | pD=fork,none | pD=fork,push | pD=fork,mirror | pD=origin,none | pD=origin,push | pD=origin,mirror | bPR=fork,none | bPR=fork,push | bPR=fork,mirror
+unset | 128/E/-/U | 0/N/o/C | 0/N/o/C | 0/N/f/C | 0/N/f/C | 0/N/f/C | 128/E/-/U | 0/N/o/C | 0/N/o/C | 0/N/f/C | 0/N/f/C | 0/N/f/C
+simple | 128/E/-/U | 0/N/o/C | 0/N/o/C | 0/N/f/C | 0/N/f/C | 0/N/f/C | 128/E/-/U | 0/N/o/C | 0/N/o/C | 0/N/f/C | 0/N/f/C | 0/N/f/C
+upstream | 128/E/-/U | 0/N/o/C | 0/N/o/C | 128/E/-/T | 0/N/f/C | 0/N/f/C | 128/E/-/U | 0/N/o/C | 0/N/o/C | 128/E/-/T | 0/N/f/C | 0/N/f/C
+current | 0/N/o/C | 0/N/o/C | 0/N/o/C | 0/N/f/C | 0/N/f/C | 0/N/f/C | 0/N/o/C | 0/N/o/C | 0/N/o/C | 0/N/f/C | 0/N/f/C | 0/N/f/C
+matching | 0/N/-/C | 0/N/o/C | 0/N/o/C | 0/N/-/C | 0/N/f/C | 0/N/f/C | 0/N/-/C | 0/N/o/C | 0/N/o/C | 0/N/-/C | 0/N/f/C | 0/N/f/C
+nothing | 128/E/-/N | 0/N/o/C | 0/N/o/C | 128/E/-/N | 0/N/f/C | 0/N/f/C | 128/E/-/N | 0/N/o/C | 0/N/o/C | 128/E/-/N | 0/N/f/C | 0/N/f/C
+upstream=no autoSetupRemote=yes
+pd\(pr,rs) | none,none | none,push | none,mirror | pD=fork,none | pD=fork,push | pD=fork,mirror | pD=origin,none | pD=origin,push | pD=origin,mirror | bPR=fork,none | bPR=fork,push | bPR=fork,mirror
+unset | 0/N/o/C | 0/N/o/C | 0/N/o/C | 0/N/f/C | 0/N/f/C | 0/N/f/C | 0/N/o/C | 0/N/o/C | 0/N/o/C | 0/N/f/C | 0/N/f/C | 0/N/f/C
+simple | 0/N/o/C | 0/N/o/C | 0/N/o/C | 0/N/f/C | 0/N/f/C | 0/N/f/C | 0/N/o/C | 0/N/o/C | 0/N/o/C | 0/N/f/C | 0/N/f/C | 0/N/f/C
+upstream | 0/N/o/C | 0/N/o/C | 0/N/o/C | 128/E/-/T | 0/N/f/C | 0/N/f/C | 0/N/o/C | 0/N/o/C | 0/N/o/C | 128/E/-/T | 0/N/f/C | 0/N/f/C
+current | 0/N/o/C | 0/N/o/C | 0/N/o/C | 0/N/f/C | 0/N/f/C | 0/N/f/C | 0/N/o/C | 0/N/o/C | 0/N/o/C | 0/N/f/C | 0/N/f/C | 0/N/f/C
+matching | 0/N/-/C | 0/N/o/C | 0/N/o/C | 0/N/-/C | 0/N/f/C | 0/N/f/C | 0/N/-/C | 0/N/o/C | 0/N/o/C | 0/N/-/C | 0/N/f/C | 0/N/f/C
+nothing | 128/E/-/N | 0/N/o/C | 0/N/o/C | 128/E/-/N | 0/N/f/C | 0/N/f/C | 128/E/-/N | 0/N/o/C | 0/N/o/C | 128/E/-/N | 0/N/f/C | 0/N/f/C
+upstream=yes autoSetupRemote=no
+pd\(pr,rs) | none,none | none,push | none,mirror | pD=fork,none | pD=fork,push | pD=fork,mirror | pD=origin,none | pD=origin,push | pD=origin,mirror | bPR=fork,none | bPR=fork,push | bPR=fork,mirror
+unset | 0/N/o/C | 0/N/o/C | 0/N/o/C | 0/N/f/C | 0/N/f/C | 0/N/f/C | 0/N/o/C | 0/N/o/C | 0/N/o/C | 0/N/f/C | 0/N/f/C | 0/N/f/C
+simple | 0/N/o/C | 0/N/o/C | 0/N/o/C | 0/N/f/C | 0/N/f/C | 0/N/f/C | 0/N/o/C | 0/N/o/C | 0/N/o/C | 0/N/f/C | 0/N/f/C | 0/N/f/C
+upstream | 0/N/o/C | 0/N/o/C | 0/N/o/C | 128/E/-/T | 0/N/f/C | 0/N/f/C | 0/N/o/C | 0/N/o/C | 0/N/o/C | 128/E/-/T | 0/N/f/C | 0/N/f/C
+current | 0/N/o/C | 0/N/o/C | 0/N/o/C | 0/N/f/C | 0/N/f/C | 0/N/f/C | 0/N/o/C | 0/N/o/C | 0/N/o/C | 0/N/f/C | 0/N/f/C | 0/N/f/C
+matching | 0/N/-/C | 0/N/o/C | 0/N/o/C | 0/N/-/C | 0/N/f/C | 0/N/f/C | 0/N/-/C | 0/N/o/C | 0/N/o/C | 0/N/-/C | 0/N/f/C | 0/N/f/C
+nothing | 128/E/-/N | 0/N/o/C | 0/N/o/C | 128/E/-/N | 0/N/f/C | 0/N/f/C | 128/E/-/N | 0/N/o/C | 0/N/o/C | 128/E/-/N | 0/N/f/C | 0/N/f/C
+upstream=yes autoSetupRemote=yes
+pd\(pr,rs) | none,none | none,push | none,mirror | pD=fork,none | pD=fork,push | pD=fork,mirror | pD=origin,none | pD=origin,push | pD=origin,mirror | bPR=fork,none | bPR=fork,push | bPR=fork,mirror
+unset | 0/N/o/C | 0/N/o/C | 0/N/o/C | 0/N/f/C | 0/N/f/C | 0/N/f/C | 0/N/o/C | 0/N/o/C | 0/N/o/C | 0/N/f/C | 0/N/f/C | 0/N/f/C
+simple | 0/N/o/C | 0/N/o/C | 0/N/o/C | 0/N/f/C | 0/N/f/C | 0/N/f/C | 0/N/o/C | 0/N/o/C | 0/N/o/C | 0/N/f/C | 0/N/f/C | 0/N/f/C
+upstream | 0/N/o/C | 0/N/o/C | 0/N/o/C | 128/E/-/T | 0/N/f/C | 0/N/f/C | 0/N/o/C | 0/N/o/C | 0/N/o/C | 128/E/-/T | 0/N/f/C | 0/N/f/C
+current | 0/N/o/C | 0/N/o/C | 0/N/o/C | 0/N/f/C | 0/N/f/C | 0/N/f/C | 0/N/o/C | 0/N/o/C | 0/N/o/C | 0/N/f/C | 0/N/f/C | 0/N/f/C
+matching | 0/N/-/C | 0/N/o/C | 0/N/o/C | 0/N/-/C | 0/N/f/C | 0/N/f/C | 0/N/-/C | 0/N/o/C | 0/N/o/C | 0/N/-/C | 0/N/f/C | 0/N/f/C
+nothing | 128/E/-/N | 0/N/o/C | 0/N/o/C | 128/E/-/N | 0/N/f/C | 0/N/f/C | 128/E/-/N | 0/N/o/C | 0/N/o/C | 128/E/-/N | 0/N/f/C | 0/N/f/C

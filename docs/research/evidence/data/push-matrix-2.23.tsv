@@ -1,0 +1,289 @@
+ver	push.default	upstream	pushremote	refspec	autoSetup	rc	stdout	received	bogus_rc	bogus_class	predicate	stderr(real)
+223	unset	no	none	none	no	128	empty	none	128	no-upstream	yes	fatal: The current branch nb has no upstream branch.
+223	unset	no	none	none	yes	128	empty	none	128	no-upstream	no	fatal: The current branch nb has no upstream branch.
+223	unset	no	none	push	no	0	nonempty	origin	128	contacted	no	
+223	unset	no	none	push	yes	0	nonempty	origin	128	contacted	no	
+223	unset	no	none	mirror	no	0	nonempty	origin	128	contacted	no	
+223	unset	no	none	mirror	yes	0	nonempty	origin	128	contacted	no	
+223	unset	no	pushDefault=fork	none	no	0	nonempty	fork	128	contacted	yes	
+223	unset	no	pushDefault=fork	none	yes	0	nonempty	fork	128	contacted	no	
+223	unset	no	pushDefault=fork	push	no	0	nonempty	fork	128	contacted	no	
+223	unset	no	pushDefault=fork	push	yes	0	nonempty	fork	128	contacted	no	
+223	unset	no	pushDefault=fork	mirror	no	0	nonempty	fork	128	contacted	no	
+223	unset	no	pushDefault=fork	mirror	yes	0	nonempty	fork	128	contacted	no	
+223	unset	no	pushDefault=origin	none	no	128	empty	none	128	no-upstream	yes	fatal: The current branch nb has no upstream branch.
+223	unset	no	pushDefault=origin	none	yes	128	empty	none	128	no-upstream	no	fatal: The current branch nb has no upstream branch.
+223	unset	no	pushDefault=origin	push	no	0	nonempty	origin	128	contacted	no	
+223	unset	no	pushDefault=origin	push	yes	0	nonempty	origin	128	contacted	no	
+223	unset	no	pushDefault=origin	mirror	no	0	nonempty	origin	128	contacted	no	
+223	unset	no	pushDefault=origin	mirror	yes	0	nonempty	origin	128	contacted	no	
+223	unset	no	branch.pushRemote=fork	none	no	0	nonempty	fork	128	contacted	yes	
+223	unset	no	branch.pushRemote=fork	none	yes	0	nonempty	fork	128	contacted	no	
+223	unset	no	branch.pushRemote=fork	push	no	0	nonempty	fork	128	contacted	no	
+223	unset	no	branch.pushRemote=fork	push	yes	0	nonempty	fork	128	contacted	no	
+223	unset	no	branch.pushRemote=fork	mirror	no	0	nonempty	fork	128	contacted	no	
+223	unset	no	branch.pushRemote=fork	mirror	yes	0	nonempty	fork	128	contacted	no	
+223	unset	yes	none	none	no	0	nonempty	origin	128	contacted	no	
+223	unset	yes	none	none	yes	0	nonempty	origin	128	contacted	no	
+223	unset	yes	none	push	no	0	nonempty	origin	128	contacted	no	
+223	unset	yes	none	push	yes	0	nonempty	origin	128	contacted	no	
+223	unset	yes	none	mirror	no	0	nonempty	origin	128	contacted	no	
+223	unset	yes	none	mirror	yes	0	nonempty	origin	128	contacted	no	
+223	unset	yes	pushDefault=fork	none	no	0	nonempty	fork	128	contacted	no	
+223	unset	yes	pushDefault=fork	none	yes	0	nonempty	fork	128	contacted	no	
+223	unset	yes	pushDefault=fork	push	no	0	nonempty	fork	128	contacted	no	
+223	unset	yes	pushDefault=fork	push	yes	0	nonempty	fork	128	contacted	no	
+223	unset	yes	pushDefault=fork	mirror	no	0	nonempty	fork	128	contacted	no	
+223	unset	yes	pushDefault=fork	mirror	yes	0	nonempty	fork	128	contacted	no	
+223	unset	yes	pushDefault=origin	none	no	0	nonempty	origin	128	contacted	no	
+223	unset	yes	pushDefault=origin	none	yes	0	nonempty	origin	128	contacted	no	
+223	unset	yes	pushDefault=origin	push	no	0	nonempty	origin	128	contacted	no	
+223	unset	yes	pushDefault=origin	push	yes	0	nonempty	origin	128	contacted	no	
+223	unset	yes	pushDefault=origin	mirror	no	0	nonempty	origin	128	contacted	no	
+223	unset	yes	pushDefault=origin	mirror	yes	0	nonempty	origin	128	contacted	no	
+223	unset	yes	branch.pushRemote=fork	none	no	0	nonempty	fork	128	contacted	no	
+223	unset	yes	branch.pushRemote=fork	none	yes	0	nonempty	fork	128	contacted	no	
+223	unset	yes	branch.pushRemote=fork	push	no	0	nonempty	fork	128	contacted	no	
+223	unset	yes	branch.pushRemote=fork	push	yes	0	nonempty	fork	128	contacted	no	
+223	unset	yes	branch.pushRemote=fork	mirror	no	0	nonempty	fork	128	contacted	no	
+223	unset	yes	branch.pushRemote=fork	mirror	yes	0	nonempty	fork	128	contacted	no	
+223	simple	no	none	none	no	128	empty	none	128	no-upstream	yes	fatal: The current branch nb has no upstream branch.
+223	simple	no	none	none	yes	128	empty	none	128	no-upstream	no	fatal: The current branch nb has no upstream branch.
+223	simple	no	none	push	no	0	nonempty	origin	128	contacted	no	
+223	simple	no	none	push	yes	0	nonempty	origin	128	contacted	no	
+223	simple	no	none	mirror	no	0	nonempty	origin	128	contacted	no	
+223	simple	no	none	mirror	yes	0	nonempty	origin	128	contacted	no	
+223	simple	no	pushDefault=fork	none	no	0	nonempty	fork	128	contacted	yes	
+223	simple	no	pushDefault=fork	none	yes	0	nonempty	fork	128	contacted	no	
+223	simple	no	pushDefault=fork	push	no	0	nonempty	fork	128	contacted	no	
+223	simple	no	pushDefault=fork	push	yes	0	nonempty	fork	128	contacted	no	
+223	simple	no	pushDefault=fork	mirror	no	0	nonempty	fork	128	contacted	no	
+223	simple	no	pushDefault=fork	mirror	yes	0	nonempty	fork	128	contacted	no	
+223	simple	no	pushDefault=origin	none	no	128	empty	none	128	no-upstream	yes	fatal: The current branch nb has no upstream branch.
+223	simple	no	pushDefault=origin	none	yes	128	empty	none	128	no-upstream	no	fatal: The current branch nb has no upstream branch.
+223	simple	no	pushDefault=origin	push	no	0	nonempty	origin	128	contacted	no	
+223	simple	no	pushDefault=origin	push	yes	0	nonempty	origin	128	contacted	no	
+223	simple	no	pushDefault=origin	mirror	no	0	nonempty	origin	128	contacted	no	
+223	simple	no	pushDefault=origin	mirror	yes	0	nonempty	origin	128	contacted	no	
+223	simple	no	branch.pushRemote=fork	none	no	0	nonempty	fork	128	contacted	yes	
+223	simple	no	branch.pushRemote=fork	none	yes	0	nonempty	fork	128	contacted	no	
+223	simple	no	branch.pushRemote=fork	push	no	0	nonempty	fork	128	contacted	no	
+223	simple	no	branch.pushRemote=fork	push	yes	0	nonempty	fork	128	contacted	no	
+223	simple	no	branch.pushRemote=fork	mirror	no	0	nonempty	fork	128	contacted	no	
+223	simple	no	branch.pushRemote=fork	mirror	yes	0	nonempty	fork	128	contacted	no	
+223	simple	yes	none	none	no	0	nonempty	origin	128	contacted	no	
+223	simple	yes	none	none	yes	0	nonempty	origin	128	contacted	no	
+223	simple	yes	none	push	no	0	nonempty	origin	128	contacted	no	
+223	simple	yes	none	push	yes	0	nonempty	origin	128	contacted	no	
+223	simple	yes	none	mirror	no	0	nonempty	origin	128	contacted	no	
+223	simple	yes	none	mirror	yes	0	nonempty	origin	128	contacted	no	
+223	simple	yes	pushDefault=fork	none	no	0	nonempty	fork	128	contacted	no	
+223	simple	yes	pushDefault=fork	none	yes	0	nonempty	fork	128	contacted	no	
+223	simple	yes	pushDefault=fork	push	no	0	nonempty	fork	128	contacted	no	
+223	simple	yes	pushDefault=fork	push	yes	0	nonempty	fork	128	contacted	no	
+223	simple	yes	pushDefault=fork	mirror	no	0	nonempty	fork	128	contacted	no	
+223	simple	yes	pushDefault=fork	mirror	yes	0	nonempty	fork	128	contacted	no	
+223	simple	yes	pushDefault=origin	none	no	0	nonempty	origin	128	contacted	no	
+223	simple	yes	pushDefault=origin	none	yes	0	nonempty	origin	128	contacted	no	
+223	simple	yes	pushDefault=origin	push	no	0	nonempty	origin	128	contacted	no	
+223	simple	yes	pushDefault=origin	push	yes	0	nonempty	origin	128	contacted	no	
+223	simple	yes	pushDefault=origin	mirror	no	0	nonempty	origin	128	contacted	no	
+223	simple	yes	pushDefault=origin	mirror	yes	0	nonempty	origin	128	contacted	no	
+223	simple	yes	branch.pushRemote=fork	none	no	0	nonempty	fork	128	contacted	no	
+223	simple	yes	branch.pushRemote=fork	none	yes	0	nonempty	fork	128	contacted	no	
+223	simple	yes	branch.pushRemote=fork	push	no	0	nonempty	fork	128	contacted	no	
+223	simple	yes	branch.pushRemote=fork	push	yes	0	nonempty	fork	128	contacted	no	
+223	simple	yes	branch.pushRemote=fork	mirror	no	0	nonempty	fork	128	contacted	no	
+223	simple	yes	branch.pushRemote=fork	mirror	yes	0	nonempty	fork	128	contacted	no	
+223	upstream	no	none	none	no	128	empty	none	128	no-upstream	yes	fatal: The current branch nb has no upstream branch.
+223	upstream	no	none	none	yes	128	empty	none	128	no-upstream	no	fatal: The current branch nb has no upstream branch.
+223	upstream	no	none	push	no	0	nonempty	origin	128	contacted	no	
+223	upstream	no	none	push	yes	0	nonempty	origin	128	contacted	no	
+223	upstream	no	none	mirror	no	0	nonempty	origin	128	contacted	no	
+223	upstream	no	none	mirror	yes	0	nonempty	origin	128	contacted	no	
+223	upstream	no	pushDefault=fork	none	no	128	empty	none	128	no-upstream	yes	fatal: The current branch nb has no upstream branch.
+223	upstream	no	pushDefault=fork	none	yes	128	empty	none	128	no-upstream	no	fatal: The current branch nb has no upstream branch.
+223	upstream	no	pushDefault=fork	push	no	0	nonempty	fork	128	contacted	no	
+223	upstream	no	pushDefault=fork	push	yes	0	nonempty	fork	128	contacted	no	
+223	upstream	no	pushDefault=fork	mirror	no	0	nonempty	fork	128	contacted	no	
+223	upstream	no	pushDefault=fork	mirror	yes	0	nonempty	fork	128	contacted	no	
+223	upstream	no	pushDefault=origin	none	no	128	empty	none	128	no-upstream	yes	fatal: The current branch nb has no upstream branch.
+223	upstream	no	pushDefault=origin	none	yes	128	empty	none	128	no-upstream	no	fatal: The current branch nb has no upstream branch.
+223	upstream	no	pushDefault=origin	push	no	0	nonempty	origin	128	contacted	no	
+223	upstream	no	pushDefault=origin	push	yes	0	nonempty	origin	128	contacted	no	
+223	upstream	no	pushDefault=origin	mirror	no	0	nonempty	origin	128	contacted	no	
+223	upstream	no	pushDefault=origin	mirror	yes	0	nonempty	origin	128	contacted	no	
+223	upstream	no	branch.pushRemote=fork	none	no	128	empty	none	128	no-upstream	yes	fatal: The current branch nb has no upstream branch.
+223	upstream	no	branch.pushRemote=fork	none	yes	128	empty	none	128	no-upstream	no	fatal: The current branch nb has no upstream branch.
+223	upstream	no	branch.pushRemote=fork	push	no	0	nonempty	fork	128	contacted	no	
+223	upstream	no	branch.pushRemote=fork	push	yes	0	nonempty	fork	128	contacted	no	
+223	upstream	no	branch.pushRemote=fork	mirror	no	0	nonempty	fork	128	contacted	no	
+223	upstream	no	branch.pushRemote=fork	mirror	yes	0	nonempty	fork	128	contacted	no	
+223	upstream	yes	none	none	no	0	nonempty	origin	128	contacted	no	
+223	upstream	yes	none	none	yes	0	nonempty	origin	128	contacted	no	
+223	upstream	yes	none	push	no	0	nonempty	origin	128	contacted	no	
+223	upstream	yes	none	push	yes	0	nonempty	origin	128	contacted	no	
+223	upstream	yes	none	mirror	no	0	nonempty	origin	128	contacted	no	
+223	upstream	yes	none	mirror	yes	0	nonempty	origin	128	contacted	no	
+223	upstream	yes	pushDefault=fork	none	no	128	empty	none	128	triangular	no	fatal: You are pushing to remote 'fork', which is not the upstream of
+223	upstream	yes	pushDefault=fork	none	yes	128	empty	none	128	triangular	no	fatal: You are pushing to remote 'fork', which is not the upstream of
+223	upstream	yes	pushDefault=fork	push	no	0	nonempty	fork	128	contacted	no	
+223	upstream	yes	pushDefault=fork	push	yes	0	nonempty	fork	128	contacted	no	
+223	upstream	yes	pushDefault=fork	mirror	no	0	nonempty	fork	128	contacted	no	
+223	upstream	yes	pushDefault=fork	mirror	yes	0	nonempty	fork	128	contacted	no	
+223	upstream	yes	pushDefault=origin	none	no	0	nonempty	origin	128	contacted	no	
+223	upstream	yes	pushDefault=origin	none	yes	0	nonempty	origin	128	contacted	no	
+223	upstream	yes	pushDefault=origin	push	no	0	nonempty	origin	128	contacted	no	
+223	upstream	yes	pushDefault=origin	push	yes	0	nonempty	origin	128	contacted	no	
+223	upstream	yes	pushDefault=origin	mirror	no	0	nonempty	origin	128	contacted	no	
+223	upstream	yes	pushDefault=origin	mirror	yes	0	nonempty	origin	128	contacted	no	
+223	upstream	yes	branch.pushRemote=fork	none	no	128	empty	none	128	triangular	no	fatal: You are pushing to remote 'fork', which is not the upstream of
+223	upstream	yes	branch.pushRemote=fork	none	yes	128	empty	none	128	triangular	no	fatal: You are pushing to remote 'fork', which is not the upstream of
+223	upstream	yes	branch.pushRemote=fork	push	no	0	nonempty	fork	128	contacted	no	
+223	upstream	yes	branch.pushRemote=fork	push	yes	0	nonempty	fork	128	contacted	no	
+223	upstream	yes	branch.pushRemote=fork	mirror	no	0	nonempty	fork	128	contacted	no	
+223	upstream	yes	branch.pushRemote=fork	mirror	yes	0	nonempty	fork	128	contacted	no	
+223	current	no	none	none	no	0	nonempty	origin	128	contacted	no	
+223	current	no	none	none	yes	0	nonempty	origin	128	contacted	no	
+223	current	no	none	push	no	0	nonempty	origin	128	contacted	no	
+223	current	no	none	push	yes	0	nonempty	origin	128	contacted	no	
+223	current	no	none	mirror	no	0	nonempty	origin	128	contacted	no	
+223	current	no	none	mirror	yes	0	nonempty	origin	128	contacted	no	
+223	current	no	pushDefault=fork	none	no	0	nonempty	fork	128	contacted	no	
+223	current	no	pushDefault=fork	none	yes	0	nonempty	fork	128	contacted	no	
+223	current	no	pushDefault=fork	push	no	0	nonempty	fork	128	contacted	no	
+223	current	no	pushDefault=fork	push	yes	0	nonempty	fork	128	contacted	no	
+223	current	no	pushDefault=fork	mirror	no	0	nonempty	fork	128	contacted	no	
+223	current	no	pushDefault=fork	mirror	yes	0	nonempty	fork	128	contacted	no	
+223	current	no	pushDefault=origin	none	no	0	nonempty	origin	128	contacted	no	
+223	current	no	pushDefault=origin	none	yes	0	nonempty	origin	128	contacted	no	
+223	current	no	pushDefault=origin	push	no	0	nonempty	origin	128	contacted	no	
+223	current	no	pushDefault=origin	push	yes	0	nonempty	origin	128	contacted	no	
+223	current	no	pushDefault=origin	mirror	no	0	nonempty	origin	128	contacted	no	
+223	current	no	pushDefault=origin	mirror	yes	0	nonempty	origin	128	contacted	no	
+223	current	no	branch.pushRemote=fork	none	no	0	nonempty	fork	128	contacted	no	
+223	current	no	branch.pushRemote=fork	none	yes	0	nonempty	fork	128	contacted	no	
+223	current	no	branch.pushRemote=fork	push	no	0	nonempty	fork	128	contacted	no	
+223	current	no	branch.pushRemote=fork	push	yes	0	nonempty	fork	128	contacted	no	
+223	current	no	branch.pushRemote=fork	mirror	no	0	nonempty	fork	128	contacted	no	
+223	current	no	branch.pushRemote=fork	mirror	yes	0	nonempty	fork	128	contacted	no	
+223	current	yes	none	none	no	0	nonempty	origin	128	contacted	no	
+223	current	yes	none	none	yes	0	nonempty	origin	128	contacted	no	
+223	current	yes	none	push	no	0	nonempty	origin	128	contacted	no	
+223	current	yes	none	push	yes	0	nonempty	origin	128	contacted	no	
+223	current	yes	none	mirror	no	0	nonempty	origin	128	contacted	no	
+223	current	yes	none	mirror	yes	0	nonempty	origin	128	contacted	no	
+223	current	yes	pushDefault=fork	none	no	0	nonempty	fork	128	contacted	no	
+223	current	yes	pushDefault=fork	none	yes	0	nonempty	fork	128	contacted	no	
+223	current	yes	pushDefault=fork	push	no	0	nonempty	fork	128	contacted	no	
+223	current	yes	pushDefault=fork	push	yes	0	nonempty	fork	128	contacted	no	
+223	current	yes	pushDefault=fork	mirror	no	0	nonempty	fork	128	contacted	no	
+223	current	yes	pushDefault=fork	mirror	yes	0	nonempty	fork	128	contacted	no	
+223	current	yes	pushDefault=origin	none	no	0	nonempty	origin	128	contacted	no	
+223	current	yes	pushDefault=origin	none	yes	0	nonempty	origin	128	contacted	no	
+223	current	yes	pushDefault=origin	push	no	0	nonempty	origin	128	contacted	no	
+223	current	yes	pushDefault=origin	push	yes	0	nonempty	origin	128	contacted	no	
+223	current	yes	pushDefault=origin	mirror	no	0	nonempty	origin	128	contacted	no	
+223	current	yes	pushDefault=origin	mirror	yes	0	nonempty	origin	128	contacted	no	
+223	current	yes	branch.pushRemote=fork	none	no	0	nonempty	fork	128	contacted	no	
+223	current	yes	branch.pushRemote=fork	none	yes	0	nonempty	fork	128	contacted	no	
+223	current	yes	branch.pushRemote=fork	push	no	0	nonempty	fork	128	contacted	no	
+223	current	yes	branch.pushRemote=fork	push	yes	0	nonempty	fork	128	contacted	no	
+223	current	yes	branch.pushRemote=fork	mirror	no	0	nonempty	fork	128	contacted	no	
+223	current	yes	branch.pushRemote=fork	mirror	yes	0	nonempty	fork	128	contacted	no	
+223	matching	no	none	none	no	0	nonempty	none	128	contacted	no	
+223	matching	no	none	none	yes	0	nonempty	none	128	contacted	no	
+223	matching	no	none	push	no	0	nonempty	origin	128	contacted	no	
+223	matching	no	none	push	yes	0	nonempty	origin	128	contacted	no	
+223	matching	no	none	mirror	no	0	nonempty	origin	128	contacted	no	
+223	matching	no	none	mirror	yes	0	nonempty	origin	128	contacted	no	
+223	matching	no	pushDefault=fork	none	no	0	nonempty	none	128	contacted	no	
+223	matching	no	pushDefault=fork	none	yes	0	nonempty	none	128	contacted	no	
+223	matching	no	pushDefault=fork	push	no	0	nonempty	fork	128	contacted	no	
+223	matching	no	pushDefault=fork	push	yes	0	nonempty	fork	128	contacted	no	
+223	matching	no	pushDefault=fork	mirror	no	0	nonempty	fork	128	contacted	no	
+223	matching	no	pushDefault=fork	mirror	yes	0	nonempty	fork	128	contacted	no	
+223	matching	no	pushDefault=origin	none	no	0	nonempty	none	128	contacted	no	
+223	matching	no	pushDefault=origin	none	yes	0	nonempty	none	128	contacted	no	
+223	matching	no	pushDefault=origin	push	no	0	nonempty	origin	128	contacted	no	
+223	matching	no	pushDefault=origin	push	yes	0	nonempty	origin	128	contacted	no	
+223	matching	no	pushDefault=origin	mirror	no	0	nonempty	origin	128	contacted	no	
+223	matching	no	pushDefault=origin	mirror	yes	0	nonempty	origin	128	contacted	no	
+223	matching	no	branch.pushRemote=fork	none	no	0	nonempty	none	128	contacted	no	
+223	matching	no	branch.pushRemote=fork	none	yes	0	nonempty	none	128	contacted	no	
+223	matching	no	branch.pushRemote=fork	push	no	0	nonempty	fork	128	contacted	no	
+223	matching	no	branch.pushRemote=fork	push	yes	0	nonempty	fork	128	contacted	no	
+223	matching	no	branch.pushRemote=fork	mirror	no	0	nonempty	fork	128	contacted	no	
+223	matching	no	branch.pushRemote=fork	mirror	yes	0	nonempty	fork	128	contacted	no	
+223	matching	yes	none	none	no	0	nonempty	none	128	contacted	no	
+223	matching	yes	none	none	yes	0	nonempty	none	128	contacted	no	
+223	matching	yes	none	push	no	0	nonempty	origin	128	contacted	no	
+223	matching	yes	none	push	yes	0	nonempty	origin	128	contacted	no	
+223	matching	yes	none	mirror	no	0	nonempty	origin	128	contacted	no	
+223	matching	yes	none	mirror	yes	0	nonempty	origin	128	contacted	no	
+223	matching	yes	pushDefault=fork	none	no	0	nonempty	none	128	contacted	no	
+223	matching	yes	pushDefault=fork	none	yes	0	nonempty	none	128	contacted	no	
+223	matching	yes	pushDefault=fork	push	no	0	nonempty	fork	128	contacted	no	
+223	matching	yes	pushDefault=fork	push	yes	0	nonempty	fork	128	contacted	no	
+223	matching	yes	pushDefault=fork	mirror	no	0	nonempty	fork	128	contacted	no	
+223	matching	yes	pushDefault=fork	mirror	yes	0	nonempty	fork	128	contacted	no	
+223	matching	yes	pushDefault=origin	none	no	0	nonempty	none	128	contacted	no	
+223	matching	yes	pushDefault=origin	none	yes	0	nonempty	none	128	contacted	no	
+223	matching	yes	pushDefault=origin	push	no	0	nonempty	origin	128	contacted	no	
+223	matching	yes	pushDefault=origin	push	yes	0	nonempty	origin	128	contacted	no	
+223	matching	yes	pushDefault=origin	mirror	no	0	nonempty	origin	128	contacted	no	
+223	matching	yes	pushDefault=origin	mirror	yes	0	nonempty	origin	128	contacted	no	
+223	matching	yes	branch.pushRemote=fork	none	no	0	nonempty	none	128	contacted	no	
+223	matching	yes	branch.pushRemote=fork	none	yes	0	nonempty	none	128	contacted	no	
+223	matching	yes	branch.pushRemote=fork	push	no	0	nonempty	fork	128	contacted	no	
+223	matching	yes	branch.pushRemote=fork	push	yes	0	nonempty	fork	128	contacted	no	
+223	matching	yes	branch.pushRemote=fork	mirror	no	0	nonempty	fork	128	contacted	no	
+223	matching	yes	branch.pushRemote=fork	mirror	yes	0	nonempty	fork	128	contacted	no	
+223	nothing	no	none	none	no	128	empty	none	128	nothing	no	fatal: You didn't specify any refspecs to push, and push.default is "nothing".
+223	nothing	no	none	none	yes	128	empty	none	128	nothing	no	fatal: You didn't specify any refspecs to push, and push.default is "nothing".
+223	nothing	no	none	push	no	0	nonempty	origin	128	contacted	no	
+223	nothing	no	none	push	yes	0	nonempty	origin	128	contacted	no	
+223	nothing	no	none	mirror	no	0	nonempty	origin	128	contacted	no	
+223	nothing	no	none	mirror	yes	0	nonempty	origin	128	contacted	no	
+223	nothing	no	pushDefault=fork	none	no	128	empty	none	128	nothing	no	fatal: You didn't specify any refspecs to push, and push.default is "nothing".
+223	nothing	no	pushDefault=fork	none	yes	128	empty	none	128	nothing	no	fatal: You didn't specify any refspecs to push, and push.default is "nothing".
+223	nothing	no	pushDefault=fork	push	no	0	nonempty	fork	128	contacted	no	
+223	nothing	no	pushDefault=fork	push	yes	0	nonempty	fork	128	contacted	no	
+223	nothing	no	pushDefault=fork	mirror	no	0	nonempty	fork	128	contacted	no	
+223	nothing	no	pushDefault=fork	mirror	yes	0	nonempty	fork	128	contacted	no	
+223	nothing	no	pushDefault=origin	none	no	128	empty	none	128	nothing	no	fatal: You didn't specify any refspecs to push, and push.default is "nothing".
+223	nothing	no	pushDefault=origin	none	yes	128	empty	none	128	nothing	no	fatal: You didn't specify any refspecs to push, and push.default is "nothing".
+223	nothing	no	pushDefault=origin	push	no	0	nonempty	origin	128	contacted	no	
+223	nothing	no	pushDefault=origin	push	yes	0	nonempty	origin	128	contacted	no	
+223	nothing	no	pushDefault=origin	mirror	no	0	nonempty	origin	128	contacted	no	
+223	nothing	no	pushDefault=origin	mirror	yes	0	nonempty	origin	128	contacted	no	
+223	nothing	no	branch.pushRemote=fork	none	no	128	empty	none	128	nothing	no	fatal: You didn't specify any refspecs to push, and push.default is "nothing".
+223	nothing	no	branch.pushRemote=fork	none	yes	128	empty	none	128	nothing	no	fatal: You didn't specify any refspecs to push, and push.default is "nothing".
+223	nothing	no	branch.pushRemote=fork	push	no	0	nonempty	fork	128	contacted	no	
+223	nothing	no	branch.pushRemote=fork	push	yes	0	nonempty	fork	128	contacted	no	
+223	nothing	no	branch.pushRemote=fork	mirror	no	0	nonempty	fork	128	contacted	no	
+223	nothing	no	branch.pushRemote=fork	mirror	yes	0	nonempty	fork	128	contacted	no	
+223	nothing	yes	none	none	no	128	empty	none	128	nothing	no	fatal: You didn't specify any refspecs to push, and push.default is "nothing".
+223	nothing	yes	none	none	yes	128	empty	none	128	nothing	no	fatal: You didn't specify any refspecs to push, and push.default is "nothing".
+223	nothing	yes	none	push	no	0	nonempty	origin	128	contacted	no	
+223	nothing	yes	none	push	yes	0	nonempty	origin	128	contacted	no	
+223	nothing	yes	none	mirror	no	0	nonempty	origin	128	contacted	no	
+223	nothing	yes	none	mirror	yes	0	nonempty	origin	128	contacted	no	
+223	nothing	yes	pushDefault=fork	none	no	128	empty	none	128	nothing	no	fatal: You didn't specify any refspecs to push, and push.default is "nothing".
+223	nothing	yes	pushDefault=fork	none	yes	128	empty	none	128	nothing	no	fatal: You didn't specify any refspecs to push, and push.default is "nothing".
+223	nothing	yes	pushDefault=fork	push	no	0	nonempty	fork	128	contacted	no	
+223	nothing	yes	pushDefault=fork	push	yes	0	nonempty	fork	128	contacted	no	
+223	nothing	yes	pushDefault=fork	mirror	no	0	nonempty	fork	128	contacted	no	
+223	nothing	yes	pushDefault=fork	mirror	yes	0	nonempty	fork	128	contacted	no	
+223	nothing	yes	pushDefault=origin	none	no	128	empty	none	128	nothing	no	fatal: You didn't specify any refspecs to push, and push.default is "nothing".
+223	nothing	yes	pushDefault=origin	none	yes	128	empty	none	128	nothing	no	fatal: You didn't specify any refspecs to push, and push.default is "nothing".
+223	nothing	yes	pushDefault=origin	push	no	0	nonempty	origin	128	contacted	no	
+223	nothing	yes	pushDefault=origin	push	yes	0	nonempty	origin	128	contacted	no	
+223	nothing	yes	pushDefault=origin	mirror	no	0	nonempty	origin	128	contacted	no	
+223	nothing	yes	pushDefault=origin	mirror	yes	0	nonempty	origin	128	contacted	no	
+223	nothing	yes	branch.pushRemote=fork	none	no	128	empty	none	128	nothing	no	fatal: You didn't specify any refspecs to push, and push.default is "nothing".
+223	nothing	yes	branch.pushRemote=fork	none	yes	128	empty	none	128	nothing	no	fatal: You didn't specify any refspecs to push, and push.default is "nothing".
+223	nothing	yes	branch.pushRemote=fork	push	no	0	nonempty	fork	128	contacted	no	
+223	nothing	yes	branch.pushRemote=fork	push	yes	0	nonempty	fork	128	contacted	no	
+223	nothing	yes	branch.pushRemote=fork	mirror	no	0	nonempty	fork	128	contacted	no	
+223	nothing	yes	branch.pushRemote=fork	mirror	yes	0	nonempty	fork	128	contacted	no	
