@@ -52,12 +52,13 @@ Kiteline 是以原生终端为核心的自托管个人 AI 开发工作台。我�
 3. 假说 A：Kiteline 同时握有输入时刻、输出流和文件系统，不适配任何 agent 也能算出“我说完这句话之后它改了什么”。
 4. 假说 B：把人做成一个可以被等待的命令（agent 调 CLI，人在手机上回，stdout 返回答案）是与 agent 无关的协作原语。
 5. 假说 C：agent 正常停止会结束全部会话，而版本必须一致，所以升级等于清场。这对重度用户可能是最痛的一处。
-6. 首次亲测（2026-12-24）：真实 Claude Code 2.1.357 卡在权限确认上，`programStatus` 为 null，侧栏没有任何提示；它运行在 alternate screen，终端侧没有滚屏历史。需要排除本容器环境变量的影响。
+6. ~~首次亲测：真实 Claude Code 卡在权限确认上，`programStatus` 为 null，侧栏没有提示。~~ **已推翻（2026-12-24）**：这是本容器 `CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1` 造成的假象。continuity 发现，主 agent 用单变量对照复现：保留该变量时记录为空，去掉后在信任目录提示处上报 `blocked/permission`（app=claude-code，msg=trust this folder）。working、done、idle 及权限弹窗的上报目前只有 continuity 的实测。主界面运行在 alternate screen、终端侧没有滚屏历史，这一点仍成立。
 
 ## 开放问题
 
-（随研究更新）
+- Claude Code 之外的主流 CLI 默认会不会上报 OSC 7501？（attention）
+- Claude Code 原生上报已经可靠时，“靠启发式判断它在等我”还有多大价值？（attention）
 
 ## 已否定的想法
 
-（随研究更新）
+- “Kiteline 看不见 Claude Code 在等人”：环境变量造成的假象，见初始判断第 6 条。教训：凡是在本容器里得到的 CLI 行为，先做单变量对照再下结论。

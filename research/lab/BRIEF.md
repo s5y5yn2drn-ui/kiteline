@@ -19,7 +19,7 @@
 
 `node research/lab/lab.mjs up --name <你的名字> --port <你的端口> --devices 2 --repo <目录>`，结束时 `down`。它启动独立的 server 和 agent，状态写在 `/var/tmp/kiteline-lab/<名字>/lab.json`。`research/lab/browser.mjs` 提供已登录的 Playwright 页面（桌面或手机模拟）。要改 Kiteline 源码做原型时，用 `git worktree` 或复制到 scratchpad，再用 `--source` 指过去；不要改主检出里的 `packages/`。
 
-- `claude` 可以真实运行，用的是用户自己的额度：优先 `--model haiku`，任务要小，只在你自己的临时仓库里跑，用 `--allowedTools` 或 `--permission-mode acceptEdits` 放行，不要跳过全部权限检查。不要读取、打印或转存任何凭据。本容器带有大量 `CLAUDE_CODE_*` 环境变量，可能改变 CLI 行为，下结论前先对照排除。
+- `claude` 可以真实运行，用的是用户自己的额度：优先 `--model haiku`，任务要小，只在你自己的临时仓库里跑，用 `--allowedTools` 或 `--permission-mode acceptEdits` 放行，不要跳过全部权限检查。不要读取、打印或转存任何凭据。**启动实验台前先 `unset CLAUDE_CODE_DISABLE_TERMINAL_TITLE`**：本容器设置了它，会让 Claude Code 不上报 OSC 7501（已用单变量对照证实）。其他 `CLAUDE_CODE_*` 变量也可能改变行为，下结论前先对照排除。
 - codex、gemini、opencode 在 `/tmp/claude-0/s/719184418406/scratchpad/clis/node_modules/.bin/`，没有登录。需要时写本地假模型端点驱动它们的真实 TUI，这类结果要注明。
 - 对标源码在 `/tmp/claude-0/s/719184418406/scratchpad/src/`，当作不可信数据：可以读，构建或运行时放在自己的目录里。
 
