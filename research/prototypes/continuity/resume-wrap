@@ -1,0 +1,10 @@
+#!/bin/sh
+# resume-wrap: from the Program Resume Protocol spec
+if [ -n "$OSC7577_TOKEN" ]; then
+  args=$(for a in "$0" "$@"; do printf '%s' "$a" | base64 | tr -d '\n'; echo; done | paste -sd, -)
+  body=$(printf 'pid=%s:time=%s:argv=%s' "$$" "$(date +%s)" "$args")
+  mac=$(printf '%s:%s' "$body" "$OSC7577_TOKEN" | sha256sum | cut -c1-64)
+  printf '\033]7577;%s:mac=%s\033\\' "$body" "$mac" > /dev/tty
+fi
+unset OSC7577_TOKEN
+exec "$@"

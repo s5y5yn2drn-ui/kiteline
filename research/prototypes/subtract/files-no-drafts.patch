@@ -1,0 +1,5360 @@
+diff --git a/packages/shared/src/protocol/navigation.ts b/packages/shared/src/protocol/navigation.ts
+index 1a017a0..3d224a2 100644
+--- a/packages/shared/src/protocol/navigation.ts
++++ b/packages/shared/src/protocol/navigation.ts
+@@ -4,7 +4,6 @@ export interface WorkspaceQuery {
+   repo?: string;
+   file?: string;
+   line?: number;
+-  draft?: string;
+   folder?: string;
+   reveal?: string;
+   search?: boolean;
+diff --git a/packages/web/src/devices/device-navigation.tsx b/packages/web/src/devices/device-navigation.tsx
+index 1c6cb2d..be02557 100644
+--- a/packages/web/src/devices/device-navigation.tsx
++++ b/packages/web/src/devices/device-navigation.tsx
+@@ -1,5 +1,5 @@
+ import { useTranslation } from "react-i18next";
+-import { ChevronDown, ChevronRight, Circle, Plus, Search, Server, X } from "lucide-react";
++import { ChevronDown, ChevronRight, Plus, Search, Server, X } from "lucide-react";
+ import { useRef, useState, type ReactElement } from "react";
+ import type { Device } from "@kiteline/shared/protocol";
+ import { IconButton } from "../components/icon-button";
+@@ -8,7 +8,6 @@ import { WorkspaceBadge } from "./workspace-badge";
+ import type { SessionListErrorPresentation } from "./session-list-error";
+ import type { TerminalStatus, WorkspaceStatus } from "./workspace-status";
+ import { devicePath, workspaceDestination, type WorkspaceTool } from "../lib/navigation";
+-import { isDirty, useDrafts, type DraftStore } from "../files/drafts";
+ import type { DeviceActions } from "./device-actions";
+ import { DeviceMenu } from "./device-menu";
+ import { WorkspaceMenu } from "./workspace-menu";
+@@ -19,7 +18,6 @@ export function DeviceNavigation({
+   deviceId,
+   workspaceId,
+   tool,
+-  drafts,
+   statuses,
+   onOpenTerminal,
+   actions,
+@@ -30,7 +28,6 @@ export function DeviceNavigation({
+   deviceId?: string;
+   workspaceId?: string;
+   tool?: WorkspaceTool;
+-  drafts: DraftStore;
+   statuses: ReadonlyMap<string, WorkspaceStatus>;
+   onOpenTerminal: (terminal: TerminalStatus) => void;
+   actions: DeviceActions;
+@@ -39,7 +36,6 @@ export function DeviceNavigation({
+ }): ReactElement {
+   const { t } = useTranslation();
+   const displayState = useDeviceDisplayStates();
+-  const openDrafts = useDrafts(drafts);
+   const [searchOpen, setSearchOpen] = useState(false);
+   const [query, setQuery] = useState("");
+   const searchButton = useRef<HTMLButtonElement>(null);
+@@ -254,16 +250,6 @@ export function DeviceNavigation({
+                           </span>
+                         )}
+                       </span>
+-                      {openDrafts.some(
+-                        (draft) =>
+-                          draft.deviceId === d.id && draft.workspaceId === w.id && isDirty(draft),
+-                      ) && (
+-                        <Circle
+-                          size={7}
+-                          fill="currentColor"
+-                          aria-label={t(($) => $.files.unsaved)}
+-                        />
+-                      )}
+                     </button>
+                   </WorkspaceMenu>
+                 </div>
+diff --git a/packages/web/src/files/actions.ts b/packages/web/src/files/actions.ts
+index c5262e7..6620e3b 100644
+--- a/packages/web/src/files/actions.ts
++++ b/packages/web/src/files/actions.ts
+@@ -1,66 +1,14 @@
+ import type { CopyItem, FileItemResult, RpcArguments } from "@kiteline/shared/protocol";
+-import { apiError, ApiError, rpc, rpcReply } from "../lib/api";
++import { apiError, ApiError, rpcReply } from "../lib/api";
+ import type { WorkspaceTarget } from "../lib/navigation";
+-import type { FileTarget } from "./content";
+-import type { DraftStore } from "./drafts";
+-
+-export function blockedBySave(
+-  store: DraftStore,
+-  { deviceId, workspaceId }: WorkspaceTarget,
+-  kind: "copy" | "move" | "delete",
+-  items: readonly CopyItem[],
+-) {
+-  if (kind === "copy") {
+-    return false;
+-  }
+-
+-  for (const item of items) {
+-    if (store.savingWithin(deviceId, workspaceId, item.path)) {
+-      return true;
+-    }
+-
+-    if (kind === "move" && item.collision === "replace") {
+-      if (store.savingWithin(deviceId, workspaceId, item.targetPath)) {
+-        return true;
+-      }
+-    }
+-  }
+-
+-  return false;
+-}
+-
+-export async function renameFile(
+-  store: DraftStore,
+-  { deviceId, workspaceId, path }: FileTarget,
+-  newName: string,
+-) {
+-  if (store.savingWithin(deviceId, workspaceId, path)) {
+-    throw new ApiError("busy", "A file save is still in progress", "failed");
+-  }
+-
+-  const change = store.capture(deviceId, workspaceId, path);
+-  const result = await rpc(deviceId, "files.rename", { workspaceId, path, newName });
+-
+-  void store.rename(result.from, result.to, change);
+-
+-  return result;
+-}
+ 
+ export async function operateFiles(
+-  store: DraftStore,
+   { deviceId, workspaceId }: WorkspaceTarget,
+   kind: "copy" | "move" | "delete",
+   items: readonly CopyItem[],
+   request: { id: string; signal: AbortSignal },
+ ): Promise<{ items: FileItemResult[]; error?: unknown }> {
+   const submitted = items.map((item) => ({ ...item }));
+-
+-  const changes = new Map(
+-    kind === "copy"
+-      ? []
+-      : submitted.map((item) => [item.path, store.capture(deviceId, workspaceId, item.path)]),
+-  );
+-
+   const params = { workspaceId, items: submitted };
+   let operation: RpcArguments<"files.copy" | "files.move" | "files.delete">;
+ 
+@@ -80,10 +28,6 @@ export async function operateFiles(
+   let error: unknown;
+ 
+   try {
+-    if (blockedBySave(store, { deviceId, workspaceId }, kind, submitted)) {
+-      throw new ApiError("busy", "A file save is still in progress", "failed");
+-    }
+-
+     const reply = await rpcReply(deviceId, request.id, operation);
+ 
+     result =
+@@ -107,23 +51,5 @@ export async function operateFiles(
+     error = reason;
+   }
+ 
+-  for (const item of result) {
+-    const change = changes.get(item.path);
+-
+-    if (!change) {
+-      continue;
+-    }
+-
+-    if (item.outcome === "succeeded") {
+-      if (kind === "move") {
+-        void store.rename(item.path, item.targetPath!, change);
+-      } else {
+-        store.deleted(change);
+-      }
+-    } else if (item.outcome === "partial" || item.outcome === "unknown") {
+-      void store.checkMissing(deviceId, workspaceId, change);
+-    }
+-  }
+-
+   return { items: result, error };
+ }
+diff --git a/packages/web/src/files/close-draft.ts b/packages/web/src/files/close-draft.ts
+deleted file mode 100644
+index 00f86b6..0000000
+diff --git a/packages/web/src/files/code-line-reference.ts b/packages/web/src/files/code-line-reference.ts
+index 63df3f6..198d4f7 100644
+--- a/packages/web/src/files/code-line-reference.ts
++++ b/packages/web/src/files/code-line-reference.ts
+@@ -1,19 +1,19 @@
+-import { draftLabel } from "./draft-label";
+-import { isDirty, type Draft } from "./drafts";
++import type { EditorState } from "@codemirror/state";
++import type { FileTarget } from "./content";
+ 
+-export function codeLineReference(draft: Draft) {
+-  const state = draft.state!;
++export function codeLineReference(
++  target: FileTarget & { deviceName: string; workspaceName: string },
++  state: EditorState,
++): string {
+   const range = state.selection.main;
+   const start = state.doc.lineAt(range.from);
+   const end = range.empty ? start : state.doc.lineAt(range.to - 1);
+ 
+   return [
+-    `Device: ${JSON.stringify(draft.deviceName)}`,
+-    `Workspace: ${JSON.stringify(draft.workspaceName)}`,
+-    draft.path
+-      ? `Workspace-relative file: ${JSON.stringify(draft.path)}`
+-      : `Untitled buffer: ${JSON.stringify(draftLabel(draft))}`,
+-    `Buffer ${start.number === end.number ? `line ${start.number}` : `lines ${start.number}-${end.number}`}${isDirty(draft) ? "; unsaved or unconfirmed" : ""}${draft.missing ? "; device file missing" : ""}`,
++    `Device: ${JSON.stringify(target.deviceName)}`,
++    `Workspace: ${JSON.stringify(target.workspaceName)}`,
++    `Workspace-relative file: ${JSON.stringify(target.path)}`,
++    start.number === end.number ? `Line ${start.number}` : `Lines ${start.number}-${end.number}`,
+     ...state
+       .sliceDoc(start.from, end.to)
+       .split("\n")
+diff --git a/packages/web/src/files/code-navigation.ts b/packages/web/src/files/code-navigation.ts
+deleted file mode 100644
+index 74916b4..0000000
+diff --git a/packages/web/src/files/disk-reader.tsx b/packages/web/src/files/disk-reader.tsx
+deleted file mode 100644
+index dc94912..0000000
+diff --git a/packages/web/src/files/draft-label.ts b/packages/web/src/files/draft-label.ts
+deleted file mode 100644
+index 0fec781..0000000
+diff --git a/packages/web/src/files/draft-tabs.tsx b/packages/web/src/files/draft-tabs.tsx
+deleted file mode 100644
+index f160327..0000000
+diff --git a/packages/web/src/files/draft-view.tsx b/packages/web/src/files/draft-view.tsx
+deleted file mode 100644
+index 1d8f0bd..0000000
+diff --git a/packages/web/src/files/drafts.ts b/packages/web/src/files/drafts.ts
+deleted file mode 100644
+index 83b1e16..0000000
+diff --git a/packages/web/src/files/edit.ts b/packages/web/src/files/edit.ts
+new file mode 100644
+index 0000000..d6fd240
+--- /dev/null
++++ b/packages/web/src/files/edit.ts
+@@ -0,0 +1,46 @@
++import { encodeText } from "@kiteline/shared/protocol/text";
++import type { TextFormat } from "@kiteline/shared/protocol";
++import { ApiError } from "../lib/api";
++import { readText, writeText, type DiskText, type FileTarget } from "./content";
++
++/** Unsaved text of one open file, together with the disk version it was based on. */
++export interface FileEdit {
++  text: string;
++  base: DiskText;
++}
++
++/**
++ * Save replaces exactly the version the edit started from. A conflict whose disk text already equals
++ * ours is an earlier save whose reply was lost, so it counts as saved.
++ */
++export async function saveEdit(
++  target: FileTarget,
++  { text, base }: FileEdit,
++  overwrite: boolean,
++): Promise<DiskText> {
++  const { signal } = new AbortController();
++  let { revision } = base.meta;
++
++  if (overwrite) {
++    ({ revision } = (await readText(target, signal)).meta);
++  }
++
++  try {
++    const bytes = encodeText(text, base.meta as TextFormat);
++
++    await writeText(target, bytes, revision, signal, () => {});
++  } catch (error) {
++    const known =
++      error instanceof ApiError && (error.code === "conflict" || error.outcome === "unknown");
++
++    const disk = known ? await readText(target, signal).catch(() => undefined) : undefined;
++
++    if (disk?.text !== text) {
++      throw error;
++    }
++
++    return disk;
++  }
++
++  return readText(target, signal);
++}
+diff --git a/packages/web/src/files/editor-command.ts b/packages/web/src/files/editor-command.ts
+new file mode 100644
+index 0000000..7bacb33
+--- /dev/null
++++ b/packages/web/src/files/editor-command.ts
+@@ -0,0 +1,14 @@
++import type { AgentEnvironment } from "@kiteline/shared/protocol";
++
++/** Open a file in the device's own editor. `+line` is understood by vi, nano, emacs and helix's kin. */
++export function editorCommand(
++  path: string,
++  line: number,
++  os: AgentEnvironment["os"] | undefined,
++): string {
++  if (os === "windows") {
++    return `& $(if ($env:EDITOR) { $env:EDITOR } else { "notepad" }) '${path.replaceAll("'", "''")}'`;
++  }
++
++  return `\${VISUAL:-\${EDITOR:-vi}} +${line} './${path.replaceAll("'", "'\\''")}'`;
++}
+diff --git a/packages/web/src/files/editor-state.ts b/packages/web/src/files/editor-state.ts
+index dad7679..0c3d418 100644
+--- a/packages/web/src/files/editor-state.ts
++++ b/packages/web/src/files/editor-state.ts
+@@ -1,27 +1,5 @@
+-import {
+-  Compartment,
+-  EditorSelection,
+-  EditorState,
+-  type Extension,
+-  type StateEffect,
+-  type Text,
+-} from "@codemirror/state";
+-import {
+-  EditorView,
+-  ViewPlugin,
+-  drawSelection,
+-  highlightActiveLine,
+-  keymap,
+-  lineNumbers,
+-} from "@codemirror/view";
+-import { defaultKeymap, history, historyKeymap, indentWithTab } from "@codemirror/commands";
+-import { bracketMatching, syntaxHighlighting } from "@codemirror/language";
+-import { classHighlighter } from "@lezer/highlight";
+-import { searchKeymap } from "@codemirror/search";
+-import { editorPhrases } from "./editor-locale";
+-
+-export const editorAppearance = new Compartment();
+-const editorHistory = new Compartment();
++import { EditorSelection, type EditorState, type Text } from "@codemirror/state";
++import { EditorView } from "@codemirror/view";
+ 
+ // Restoring the vertical position can reveal a wider line after scrollIntoView writes scrollLeft.
+ // Reapply the horizontal anchor once the restored viewport has been measured.
+@@ -61,44 +39,6 @@ export const editorScrollRestoration = EditorView.scrollHandler.of((view, range,
+   return false;
+ });
+ 
+-// CodeMirror remeasures a resized editor, but only explicit scroll requests reveal its selection.
+-const revealAfterResize = ViewPlugin.define(
+-  () => ({
+-    height: 0,
+-    frame: 0,
+-    destroy() {
+-      cancelAnimationFrame(this.frame);
+-    },
+-  }),
+-  {
+-    provide: (plugin) =>
+-      EditorView.updateListener.of((update) => {
+-        if (!update.geometryChanged) {
+-          return;
+-        }
+-
+-        const view = update.view;
+-        const resize = view.plugin(plugin)!;
+-        const height = view.scrollDOM.clientHeight;
+-        const shrank = height < resize.height;
+-
+-        resize.height = height;
+-        if (!shrank || !view.hasFocus || resize.frame) {
+-          return;
+-        }
+-
+-        // Cursor commands can force a measurement while holding their starting state.
+-        // Let the command finish before dispatching, and reveal its current selection.
+-        resize.frame = requestAnimationFrame(() => {
+-          resize.frame = 0;
+-          if (view.hasFocus) {
+-            view.dispatch({ effects: EditorView.scrollIntoView(view.state.selection.main) });
+-          }
+-        });
+-      }),
+-  },
+-);
+-
+ export const editorTheme = EditorView.theme({
+   "&": { height: "100%", background: "var(--background)" },
+   "&.cm-focused": { outline: "none" },
+@@ -160,52 +100,6 @@ export function resizeEditorFont(editor: EditorView, size: number) {
+   editor.dispatch({ effects: position });
+ }
+ 
+-export function textState(
+-  text: string,
+-  language: Compartment,
+-  phrases: Compartment,
+-  languageSupport: Extension = [],
+-) {
+-  return EditorState.create({
+-    doc: text,
+-    extensions: [
+-      editorTheme,
+-      editorScrollRestoration,
+-      revealAfterResize,
+-      editorAppearance.of([]),
+-      lineNumbers(),
+-      editorHistory.of(history()),
+-      drawSelection(),
+-      highlightActiveLine(),
+-      bracketMatching(),
+-      syntaxHighlighting(classHighlighter),
+-      keymap.of([...defaultKeymap, ...historyKeymap, ...searchKeymap, indentWithTab]),
+-      language.of(languageSupport),
+-      phrases.of(EditorState.phrases.of(editorPhrases())),
+-    ],
+-  });
+-}
+-
+-export function syncTextTransactions(
+-  state: EditorState,
+-  text: string | Text,
+-  selection?: EditorSelection,
+-  scrollTo?: StateEffect<unknown>,
+-) {
+-  // Removing the history field prevents old undo/redo from writing into the new disk text.
+-  const replaced = state.update({
+-    changes: { from: 0, to: state.doc.length, insert: text },
+-    effects: editorHistory.reconfigure([]),
+-  });
+-
+-  const restored = replaced.state.update({
+-    selection: selection ?? selectionForDocument(state, replaced.state.doc),
+-    effects: [editorHistory.reconfigure(history()), ...(scrollTo ? [scrollTo] : [])],
+-  });
+-
+-  return [replaced, restored] as const;
+-}
+-
+ export interface EditorScrollSnapshot {
+   line: number;
+   column: number;
+diff --git a/packages/web/src/files/explorer.tsx b/packages/web/src/files/explorer.tsx
+index b8f640e..58f4021 100644
+--- a/packages/web/src/files/explorer.tsx
++++ b/packages/web/src/files/explorer.tsx
+@@ -29,7 +29,6 @@ import { fileGitMarker, type FileGitMarkers } from "../git/file-tree-status";
+ import { deviceAbsolutePath } from "./paths";
+ 
+ export interface FileExplorerActions {
+-  savingWithin(path: string): boolean;
+   openFolder(path: string): void;
+   openFile(entry: Entry, focusContent?: boolean): void;
+   select(entry: Entry): void;
+@@ -147,10 +146,7 @@ export function FileExplorer({
+             </MenuItem>
+           </>
+         )}
+-        <MenuItem
+-          disabled={actions.savingWithin(entry.path!)}
+-          onClick={() => actions.rename(entry)}
+-        >
++        <MenuItem onClick={() => actions.rename(entry)}>
+           <Pencil />
+           {t(($) => $.common.rename)}
+         </MenuItem>
+@@ -158,17 +154,11 @@ export function FileExplorer({
+           <Copy />
+           {t(($) => $.common.copy)}
+         </MenuItem>
+-        <MenuItem
+-          disabled={actions.savingWithin(entry.path!)}
+-          onClick={() => actions.operate("move", entry)}
+-        >
++        <MenuItem onClick={() => actions.operate("move", entry)}>
+           <FolderInput />
+           {t(($) => $.common.move)}
+         </MenuItem>
+-        <MenuItem
+-          disabled={actions.savingWithin(entry.path!)}
+-          onClick={() => actions.operate("delete", entry)}
+-        >
++        <MenuItem onClick={() => actions.operate("delete", entry)}>
+           <Trash2 />
+           {t(($) => $.common.delete)}
+         </MenuItem>
+diff --git a/packages/web/src/files/file-browser.tsx b/packages/web/src/files/file-browser.tsx
+index 822373c..eeef791 100644
+--- a/packages/web/src/files/file-browser.tsx
++++ b/packages/web/src/files/file-browser.tsx
+@@ -11,12 +11,10 @@ import {
+   useRef,
+   useState,
+   type ReactNode,
+-  type RefObject,
+   type ReactElement,
+ } from "react";
+ import {
+   ArrowUp,
+-  FilePlus2,
+   FolderPlus,
+   ListChecks,
+   MoreHorizontal,
+@@ -50,22 +48,21 @@ import { FileNameDialog, type NameAction } from "./name-dialog";
+ import { isWithin, movedPath, parentPath } from "./paths";
+ import { useFileBrowser } from "./use-browser";
+ import { reconcileFileSelection } from "./selection";
+-import type { DraftStore } from "./drafts";
+-import { renameFile } from "./actions";
+-import { fileNavigationView, showDraft } from "./navigation";
+ import type { FileAction } from "./operation-dialog";
+-import type { TextLocation } from "./text-editor";
++import type { TextLocation } from "./file-view";
+ import { downloadFile } from "./content";
+-import { FileSearch, type FileSearchHandle } from "./file-search";
++import { FileSearch } from "./file-search";
+ import { useWorkspaceChanges } from "../lib/use-workspace-refresh";
+ import { useRead } from "../lib/use-read";
+ import { deviceFilesResource } from "./read-resource";
+ import type { FileGitMarkers } from "../git/file-tree-status";
+ 
+-type OpenFileRequest = { path: string; focusContent?: boolean } & (
+-  | { kind: "file"; position?: TextLocation; keepSearch?: boolean }
+-  | { kind: "lookup"; draftId?: string; lookup: { sessionId: string; entryKey: string } }
+-);
++interface OpenFileRequest {
++  path: string;
++  focusContent?: boolean;
++  location?: TextLocation;
++  keepSearch?: boolean;
++}
+ 
+ const downloadSpacingMs = 250;
+ 
+@@ -76,13 +73,7 @@ export function FileBrowser({
+   browsing,
+   contentVisible,
+   currentFile,
+-  onOpenContent,
+-  searchActionRef,
+-  navigationHost,
+-  onShowNavigationResults,
+-  onCloseNavigation,
+   onOpenFile,
+-  store,
+   onUpload,
+   onOperation,
+   children,
+@@ -94,13 +85,7 @@ export function FileBrowser({
+   browsing: boolean;
+   contentVisible: boolean;
+   currentFile?: string;
+-  onOpenContent(): void;
+-  searchActionRef: RefObject<FileSearchHandle | null>;
+-  navigationHost: HTMLElement | null;
+-  onShowNavigationResults(): void;
+-  onCloseNavigation(): void;
+   onOpenFile(request: OpenFileRequest): void;
+-  store: DraftStore;
+   onUpload(files: File[], folder: string): void;
+   onOperation(action: FileAction, folder: string): void;
+   children: ReactNode;
+@@ -269,7 +254,7 @@ export function FileBrowser({
+   const target = { deviceId: device.id, workspaceId: workspace.id };
+ 
+   function updateQuery(query: WorkspaceQuery, options: NavigationOptions = {}) {
+-    updateWorkspaceQuery(target, query, { ...fileNavigationView(memory), ...options });
++    updateWorkspaceQuery(target, query, { intent: "view", ...options });
+   }
+ 
+   function enter(path: string): void {
+@@ -304,7 +289,7 @@ export function FileBrowser({
+ 
+   function open(entry: Entry, focusContent = false) {
+     setNotice(undefined);
+-    onOpenFile({ kind: "file", path: entry.path!, focusContent });
++    onOpenFile({ path: entry.path!, focusContent });
+   }
+ 
+   function download(path: string) {
+@@ -401,10 +386,7 @@ export function FileBrowser({
+     }
+   }
+ 
+-  const savingWithin = (path: string) => store.savingWithin(device.id, workspace.id, path);
+-
+   const explorerActions: FileExplorerActions = {
+-    savingWithin,
+     openFolder: enter,
+     openFile: open,
+     select(entry) {
+@@ -470,49 +452,28 @@ export function FileBrowser({
+         <FileSearch
+           memory={memory}
+           ref={searchRegion}
+-          actionRef={searchActionRef}
+-          navigationHost={navigationHost}
+-          store={store}
+-          onShowCandidates={onShowNavigationResults}
+-          onCloseNavigation={onCloseNavigation}
+-          onShowContent={onOpenContent}
+           deviceId={device.id}
+           workspaceId={workspace.id}
+           workspaceName={workspace.name}
+           active={browsing && searching}
+-          contentVisible={contentVisible}
+           disabled={!enabled}
+           onBack={() => updateQuery({ search: undefined })}
+-          onOpen={(request) => {
+-            const { entry, focusContent } = request;
+-            const { match } = entry;
+-
+-            if (request.kind === "lookup") {
+-              onOpenFile({
+-                kind: "lookup",
+-                path: match.path,
+-                draftId: entry.draftId,
+-                lookup: request.lookup,
+-                focusContent,
+-              });
+-            } else {
+-              onOpenFile({
+-                kind: "file",
+-                path: match.path,
+-                position: match.line
+-                  ? {
+-                      line: match.line,
+-                      range: match.ranges?.[0],
+-                      query: request.query,
+-                      wholeWord: request.wholeWord,
+-                      byteColumn: match.byteColumn,
+-                    }
+-                  : undefined,
+-                keepSearch: true,
+-                focusContent,
+-              });
+-            }
+-          }}
++          onOpen={({ match, query, wholeWord, focusContent }) =>
++            onOpenFile({
++              path: match.path,
++              location: match.line
++                ? {
++                    line: match.line,
++                    range: match.ranges?.[0],
++                    query,
++                    wholeWord,
++                    byteColumn: match.byteColumn,
++                  }
++                : undefined,
++              keepSearch: true,
++              focusContent,
++            })
++          }
+         />
+       </ToolSidebar>
+       <ToolHeader>
+@@ -541,32 +502,12 @@ export function FileBrowser({
+               label={t(($) => $.files.searchFiles)}
+               disabled={!enabled}
+               onClick={() => {
+-                searchActionRef.current?.showSearch();
+                 updateQuery({ search: true });
+               }}
+             >
+               <Search />
+             </IconButton>
+           )}
+-          <IconButton
+-            label={t(($) => $.files.newFile)}
+-            disabled={!enabled}
+-            onClick={() => {
+-              onOpenContent();
+-
+-              showDraft(
+-                store.open({
+-                  ...target,
+-                  path: "",
+-                  folder,
+-                  deviceName: device.name,
+-                  workspaceName: workspace.name,
+-                }),
+-              );
+-            }}
+-          >
+-            <FilePlus2 />
+-          </IconButton>
+           <input
+             ref={fileInput}
+             type="file"
+@@ -622,7 +563,6 @@ export function FileBrowser({
+                 <MenuItem
+                   disabled={!enabled}
+                   onClick={() => {
+-                    searchActionRef.current?.showSearch();
+                     updateQuery({ search: true });
+                   }}
+                 >
+@@ -693,14 +633,14 @@ export function FileBrowser({
+             </IconButton>
+             <IconButton
+               label={t(($) => $.files.moveSelected)}
+-              disabled={!enabled || [...selected.keys()].some(savingWithin)}
++              disabled={!enabled}
+               onClick={() => selectedAction("move")}
+             >
+               <FolderInput />
+             </IconButton>
+             <IconButton
+               label={t(($) => $.common.delete)}
+-              disabled={!enabled || [...selected.keys()].some(savingWithin)}
++              disabled={!enabled}
+               onClick={() => selectedAction("delete")}
+             >
+               <Trash2 />
+@@ -785,9 +725,8 @@ export function FileBrowser({
+           workspaceId={workspace.id}
+           targetOS={device.environment?.os}
+           action={action}
+-          blocked={action.kind === "rename" && savingWithin(action.entry.path!)}
+           rename={(path, name) =>
+-            renameFile(store, { deviceId: device.id, workspaceId: workspace.id, path }, name)
++            rpc(device.id, "files.rename", { workspaceId: workspace.id, path, newName: name })
+           }
+           onClose={() => setAction(undefined)}
+           onDone={(result) => {
+diff --git a/packages/web/src/files/file-content.tsx b/packages/web/src/files/file-content.tsx
+index 6011619..c776a83 100644
+--- a/packages/web/src/files/file-content.tsx
++++ b/packages/web/src/files/file-content.tsx
+@@ -5,112 +5,151 @@ import { useTranslation } from "react-i18next";
+ import { Download, RefreshCw } from "lucide-react";
+ import { ErrorNotice } from "../components/error-notice";
+ import { IconButton } from "../components/icon-button";
+-import { currentRoute, isWorkspaceRoute } from "../lib/navigation";
+-import { downloadFile, readContent, type DiskImage, type FileTarget } from "./content";
+-import type { Draft, DraftStore } from "./drafts";
++import { useWorkspaceChanges } from "../lib/use-workspace-refresh";
++import type { useTerminalFocus } from "../terminal/use-terminal-focus";
++import { downloadFile, readContent, type FileTarget } from "./content";
++import { FileView, type FileReadingView, type TextLocation } from "./file-view";
++import type { FileEdit } from "./edit";
+ import { ImagePreview } from "./image-preview";
+ import { deviceFilesResource } from "./read-resource";
+ 
++type Content = Awaited<ReturnType<typeof readContent>>;
++
++/** One open file: always the disk version, reread while visible whenever the workspace changes. */
+ export function FileContent({
+   target,
+-  store,
+   active,
++  view,
++  location,
++  locationRequestId,
++  focusMode,
+   onResolvePath,
++  edit,
++  onEditChange,
++  onOpenEditor,
+ }: {
+   target: FileTarget & { deviceName: string; workspaceName: string };
+-  store: DraftStore;
+   active: boolean;
+-  onResolvePath(requested: string, actual: string, draft?: Draft): void;
++  view: FileReadingView;
++  location?: TextLocation;
++  locationRequestId?: string;
++  focusMode?: ReturnType<typeof useTerminalFocus>;
++  onResolvePath(requested: string, actual: string): void;
++  edit?: FileEdit;
++  onEditChange(edit?: FileEdit): void;
++  onOpenEditor(line: number): void;
+ }): ReactElement {
+-  const displayState = useDeviceDisplayStates();
++  const deviceState = useDeviceDisplayStates()(target.deviceId);
+   const { t } = useTranslation();
+-  const [image, setImage] = useState<DiskImage>();
+-  const { deviceId, workspaceId, path, deviceName, workspaceName } = target;
+-  const deviceState = displayState(deviceId);
++  const [content, setContent] = useState<Content>();
++  const { deviceId, workspaceId, path } = target;
++  const online = deviceState.status === "online";
++  const enabled = active && online;
+ 
+-  const { busy, error, refresh } = useRead({
+-    enabled: active,
++  const { busy, error, refresh, handle } = useRead({
++    enabled,
+     resource: deviceFilesResource(deviceId),
+-    dependencies: [deviceId, workspaceId, path, deviceName, workspaceName, store],
+-    read: async ({ signal }) => {
+-      if (store.find(target)) {
+-        return;
+-      }
+-
+-      return readContent(target, signal);
+-    },
+-    receive: (content) => {
+-      if (!content || !isWorkspaceRoute(currentRoute(), target)) {
+-        return;
+-      }
+-
+-      if (content.kind === "text") {
+-        const actual = { ...target, path: content.value.target.path };
+-        const draft = store.open(actual, content.value);
++    dependencies: [deviceId, workspaceId, path],
++    read: ({ signal }) => readContent(target, signal),
++    receive(next) {
++      setContent((current) =>
++        current?.kind === "text" &&
++        next.kind === "text" &&
++        current.value.meta.revision === next.value.meta.revision
++          ? current
++          : next,
++      );
+ 
+-        onResolvePath(path, actual.path, draft);
+-      } else {
+-        setImage(content.value);
+-        onResolvePath(path, content.value.meta.targetPath!);
+-      }
++      onResolvePath(
++        path,
++        next.kind === "text" ? next.value.target.path : next.value.meta.targetPath!,
++      );
+     },
+   });
+ 
+-  const reload = () => void refresh();
++  useWorkspaceChanges(deviceId, workspaceId, enabled, handle);
+ 
+-  function renderFileBody(): ReactElement {
+-    if (image) {
+-      return (
++  const notice = !!error && (
++    <div role="alert" className="break-words px-3 py-2 text-sm text-destructive">
++      <ErrorNotice error={error} />
++    </div>
++  );
++
++  if (content?.kind === "image") {
++    return (
++      <>
++        {notice}
+         <ImagePreview
+-          image={image}
++          image={content.value}
+           target={target}
+-          disabled={!active}
++          disabled={!enabled}
+           reloading={busy}
+-          onReload={reload}
++          onReload={() => void refresh()}
+         />
+-      );
+-    }
+-
+-    if (deviceState.status !== "online") {
+-      return (
+-        <p role="status" className="p-4 text-sm text-muted-foreground">
+-          {t(($) => $.common[deviceState.text])}
+-        </p>
+-      );
+-    }
++      </>
++    );
++  }
+ 
++  if (content) {
+     return (
+       <>
+-        <div className="flex min-h-10 shrink-0 items-center gap-1 border-b border-border px-3">
+-          <span className="min-w-0 flex-1 truncate text-xs" title={path}>
+-            {path}
+-          </span>
+-          <IconButton label={t(($) => $.common.retry)} disabled={!active || busy} onClick={reload}>
+-            <RefreshCw />
+-          </IconButton>
+-          <IconButton
+-            label={t(($) => $.files.downloadFile)}
+-            disabled={!active}
+-            onClick={() => downloadFile(target)}
+-          >
+-            <Download />
+-          </IconButton>
+-        </div>
+-        <p role="status" className="p-4 text-sm text-muted-foreground">
+-          {busy ? t(($) => $.common.reading) : t(($) => $.files.noText)}
+-        </p>
++        {notice}
++        {!online && (
++          <p role="status" className="border-b border-border px-3 py-2 text-xs">
++            {t(($) => $.common[deviceState.text])}
++          </p>
++        )}
++        <FileView
++          target={target}
++          disk={content.value}
++          view={view}
++          visible={active}
++          location={location}
++          locationRequestId={locationRequestId}
++          focusMode={focusMode}
++          initialEdit={edit}
++          onEditChange={onEditChange}
++          onSaved={(value) => setContent({ kind: "text", value })}
++          online={online}
++          onOpenEditor={enabled ? onOpenEditor : undefined}
++        />
+       </>
+     );
+   }
+ 
++  let message: string = t(($) => $.files.noText);
++
++  if (!online) {
++    message = t(($) => $.common[deviceState.text]);
++  } else if (busy) {
++    message = t(($) => $.common.reading);
++  }
++
+   return (
+     <>
+-      {!!error && (
+-        <div role="alert" className="break-words px-3 py-2 text-sm text-destructive">
+-          <ErrorNotice error={error} />
+-        </div>
+-      )}
+-      {renderFileBody()}
++      {notice}
++      <div className="flex min-h-10 shrink-0 items-center gap-1 border-b border-border px-3">
++        <span className="min-w-0 flex-1 truncate text-xs" title={path}>
++          {path}
++        </span>
++        <IconButton
++          label={t(($) => $.common.retry)}
++          disabled={!enabled || busy}
++          onClick={() => void refresh()}
++        >
++          <RefreshCw />
++        </IconButton>
++        <IconButton
++          label={t(($) => $.files.downloadFile)}
++          disabled={!enabled}
++          onClick={() => downloadFile(target)}
++        >
++          <Download />
++        </IconButton>
++      </div>
++      <p role="status" className="p-4 text-sm text-muted-foreground">
++        {message}
++      </p>
+     </>
+   );
+ }
+diff --git a/packages/web/src/files/file-search-state.ts b/packages/web/src/files/file-search-state.ts
+index 650488d..bb267fc 100644
+--- a/packages/web/src/files/file-search-state.ts
++++ b/packages/web/src/files/file-search-state.ts
+@@ -1,16 +1,12 @@
+-import type { SearchResult } from "@kiteline/shared/protocol";
+-import type { CodeNavigationRequest, NavigationSearchEntry } from "./code-navigation";
+-import type { NavigationTracker } from "./navigation-tracker";
++import type { SearchMatch, SearchResult } from "@kiteline/shared/protocol";
+ 
+-export type NavigationSession = CodeNavigationRequest & { id: string; tracker: NavigationTracker };
+ export type SearchResponse = SearchResult & { query: string; wholeWord: boolean };
+-export type FileSearchView = "manual" | "navigation";
+-export type OpenSearchEntry = (
+-  request: { entry: NavigationSearchEntry; focusContent?: boolean } & (
+-    | { kind: "search"; query: string | undefined; wholeWord: boolean }
+-    | { kind: "lookup"; lookup: { sessionId: string; entryKey: string } }
+-  ),
+-) => void;
++export type OpenSearchEntry = (request: {
++  match: SearchMatch;
++  query: string | undefined;
++  wholeWord: boolean;
++  focusContent?: boolean;
++}) => void;
+ 
+ export interface FileSearchInput {
+   readonly mode: "name" | "content";
+@@ -97,20 +93,6 @@ export function resumeUnavailableFileSearch(state: FileSearchState): FileSearchS
+   return recoverFileSearch(state);
+ }
+ 
+-export interface FileNavigationState {
+-  session: NavigationSession;
+-  result?: SearchResponse;
+-  selection?: { entry: NavigationSearchEntry; requestId: string };
+-}
+-
+ export interface FileSearchMemory {
+   fileSearch?: FileSearchState;
+-  fileNavigation?: FileNavigationState;
+-  fileSearchView?: FileSearchView;
+-}
+-
+-export function endFileNavigation(memory: FileSearchMemory) {
+-  memory.fileNavigation?.session.tracker.dispose();
+-  memory.fileNavigation = undefined;
+-  memory.fileSearchView = "manual";
+ }
+diff --git a/packages/web/src/files/file-search.tsx b/packages/web/src/files/file-search.tsx
+index e77c4d2..9cefe40 100644
+--- a/packages/web/src/files/file-search.tsx
++++ b/packages/web/src/files/file-search.tsx
+@@ -1,155 +1,50 @@
+ import { useTranslation } from "react-i18next";
+-import {
+-  Fragment,
+-  useEffect,
+-  useEffectEvent,
+-  useImperativeHandle,
+-  useLayoutEffect,
+-  useMemo,
+-  useRef,
+-  type Ref,
+-  type ReactElement,
+-} from "react";
+-import { createPortal } from "react-dom";
++import { Fragment, useEffect, useEffectEvent, useRef, type Ref, type ReactElement } from "react";
+ import { ArrowLeft, Search, X } from "lucide-react";
+ import { FileIcon } from "../components/file-icon";
+ import type { SearchMatch } from "@kiteline/shared/protocol";
+ import { IconButton } from "../components/icon-button";
+ import { Button } from "../components/ui/button";
+ import { Input } from "../components/ui/input";
+-import { isMobile, useMobile } from "../lib/use-mobile";
++import { isMobile } from "../lib/use-mobile";
+ import { ErrorNotice } from "../components/error-notice";
+-import {
+-  navigationSearchEntries,
+-  type CodeNavigationRequest,
+-  type NavigationSearchEntry,
+-} from "./code-navigation";
+-import type { DraftStore } from "./drafts";
+ import type { FileSearchMemory, OpenSearchEntry } from "./file-search-state";
+ import { useFileSearch } from "./use-file-search";
+-import { useHistoricalFileLocation } from "./navigation";
+-import { NavigationPeek } from "./navigation-peek";
+-
+-type NavigationGroup = CodeNavigationRequest["initialGroup"];
+-
+-export interface FileSearchHandle {
+-  navigateName(request: CodeNavigationRequest): void;
+-  showSearch(): void;
+-}
+ 
+ export function FileSearch({
+   memory,
+   ref,
+-  actionRef,
+   deviceId,
+   workspaceId,
+   workspaceName,
+   active,
+-  contentVisible,
+   disabled,
+   onBack,
+   onOpen,
+-  navigationHost,
+-  store,
+-  onShowCandidates,
+-  onShowContent,
+-  onCloseNavigation,
+ }: {
+   memory: FileSearchMemory;
+   ref?: Ref<HTMLElement>;
+-  actionRef?: Ref<FileSearchHandle>;
+   deviceId: string;
+   workspaceId: string;
+   workspaceName: string;
+   active: boolean;
+-  contentVisible: boolean;
+   disabled: boolean;
+   onBack(): void;
+   onOpen: OpenSearchEntry;
+-  navigationHost: HTMLElement | null;
+-  store: DraftStore;
+-  onShowCandidates(): void;
+-  onShowContent(): void;
+-  onCloseNavigation(): void;
+ }): ReactElement {
+   const { t } = useTranslation();
+-  const mobile = useMobile();
+   const input = useRef<HTMLInputElement>(null);
+-  const groupHeadings = useRef<Partial<Record<NavigationGroup, HTMLHeadingElement | null>>>({});
+-  const historical = useHistoricalFileLocation();
+ 
+-  const search = useFileSearch({
++  const { search, busy, cancelled, error, change, cancel, submit } = useFileSearch({
+     memory,
+     deviceId,
+     workspaceId,
+-    store,
+-    onOpen,
+-    onShowContent,
+     active,
+     disabled,
+-    contentVisible,
+-    mobile,
+   });
+ 
+-  const {
+-    manual,
+-    nameSearch,
+-    session,
+-    view,
+-    peekVisible,
+-    entries: navigationEntries,
+-    activity: { busy, status },
+-    changeSearch,
+-    cancel,
+-    previewAt,
+-    openDocumentAt,
+-  } = search;
+-
+-  const pendingGroup = useRef<NavigationGroup | undefined>(undefined);
+-  const navigation = view === "navigation" ? session : undefined;
+-  const originLocation = session?.tracker.originLocation();
+-  const result = navigation ? nameSearch?.result : manual.result;
+-
+-  const entries = useMemo(
+-    () => (navigation ? navigationEntries : navigationSearchEntries(manual.result)),
+-    [navigation, navigationEntries, manual.result],
+-  );
+-
+-  const { mode, query, includeIgnored, wholeWord } = manual.input;
+-  const selection = nameSearch?.selection;
+-
+-  const selectedIndex = selection
+-    ? navigationEntries.findIndex((entry) => entry.key === selection.entry.key)
+-    : -1;
+-
+-  const selected = navigationEntries[selectedIndex] ?? selection?.entry;
+-  const selectionMissing = !!selection && selectedIndex < 0;
+-
+-  const documentIndex =
+-    historical?.kind === "document" && historical.sessionId === session?.id ? selectedIndex : -1;
+-
+-  const activeIndex = peekVisible ? selectedIndex : documentIndex;
+-
+-  const nextIndex = selectionMissing
+-    ? -1
+-    : navigationEntries.findIndex((entry, index) => index > activeIndex && !entry.isOrigin);
+-
+-  const definitionCount = navigationEntries.filter((entry) => entry.group === "definitions").length;
+-
+-  const groups = [
+-    {
+-      key: "definitions" as const,
+-      label: t(($) => $.files.possibleDefinitions),
+-      count: definitionCount,
+-      start: 0,
+-    },
+-    {
+-      key: "occurrences" as const,
+-      label: t(($) => $.files.otherOccurrences),
+-      count: navigationEntries.length - definitionCount,
+-      start: definitionCount,
+-    },
+-  ];
++  const { result } = search;
++  const { mode, query, includeIgnored, wholeWord } = search.input;
+ 
+   const focusEmpty = useEffectEvent(() => {
+     // A dialog may remain open when browser history reactivates search.
+@@ -157,7 +52,7 @@ export function FileSearch({
+       return;
+     }
+ 
+-    if (view === "manual" && !isMobile() && !query && !busy && !status && !result) {
++    if (!isMobile() && !query && !busy && !result) {
+       input.current?.focus({ preventScroll: true });
+     }
+   });
+@@ -166,382 +61,172 @@ export function FileSearch({
+     if (active) {
+       focusEmpty();
+     }
+-  }, [active, view]);
+-
+-  function openAt(index: number, focusContent = false) {
+-    if (navigation) {
+-      previewAt(index);
+-    } else {
+-      const entry = entries[index];
+-
+-      if (entry) {
+-        onOpen({
+-          kind: "search",
+-          entry,
+-          query: manual.result?.query,
+-          wholeWord: manual.result?.wholeWord ?? false,
+-          focusContent,
+-        });
+-      }
+-    }
+-  }
+-
+-  function returnToOrigin() {
+-    if (!search.returnToOrigin()) {
+-      onShowContent();
+-      onCloseNavigation();
+-    }
+-  }
+-
+-  function locateGroup(group: NavigationGroup) {
+-    const heading = groupHeadings.current[group];
+-
+-    heading?.scrollIntoView({ block: "start", inline: "nearest" });
+-    if (!isMobile()) {
+-      heading?.focus({ preventScroll: true });
+-    }
+-  }
+-
+-  useLayoutEffect(() => {
+-    const group = pendingGroup.current;
+-
+-    pendingGroup.current = undefined;
+-    if (active && navigation && group) {
+-      locateGroup(group);
+-    }
+-  }, [active, navigation]);
+-
+-  useEffect(() => {
+-    if (!active || !navigation || busy) {
+-      return;
+-    }
+-
+-    const heading = Object.values(groupHeadings.current).find(
+-      (heading) => heading && heading.ownerDocument.activeElement === heading,
+-    );
+-
+-    heading?.scrollIntoView({ block: "start", inline: "nearest" });
+-  }, [active, navigation, nameSearch, busy]);
+-
+-  useImperativeHandle(actionRef, () => ({
+-    showSearch: search.showSearch,
+-    navigateName(next) {
+-      if (disabled) {
+-        return;
+-      }
+-
+-      search.navigateName(next);
+-      pendingGroup.current = next.initialGroup;
+-    },
+-  }));
+-
+-  function showCandidates() {
+-    search.showCandidates(isMobile());
+-    onShowCandidates();
+-    locateGroup(navigationEntries[activeIndex]?.group ?? "definitions");
+-  }
++  }, [active]);
+ 
+-  function renderEntry(entry: NavigationSearchEntry, index: number) {
+-    return (
+-      <button
+-        key={entry.key}
+-        aria-current={navigation && activeIndex === index ? "location" : undefined}
+-        onClick={() => openAt(index)}
+-        onKeyDown={(event) => {
+-          if (
+-            event.key !== "Enter" ||
+-            event.ctrlKey ||
+-            event.altKey ||
+-            event.metaKey ||
+-            event.shiftKey
+-          ) {
+-            return;
+-          }
+-
+-          event.preventDefault();
+-          openAt(index, true);
+-        }}
+-        className={`block w-full border-b border-border px-4 py-3 text-left hover:bg-muted ${navigation && activeIndex === index ? "bg-primary-soft" : ""}`}
+-      >
+-        <span className="flex items-start gap-2 text-xs">
+-          <FileIcon path={entry.match.path} size={14} className="mt-0.5" />
+-          <span className="min-w-0 break-all">
+-            {entry.match.path}
+-            {entry.match.line ? `:${entry.match.line}` : ""}
+-          </span>
+-          {entry.isOrigin && (
+-            <span className="ml-auto shrink-0 text-primary">
+-              {t(($) => $.files.navigationStart)}
+-            </span>
+-          )}
+-        </span>
+-        {entry.match.text !== undefined && <MatchText match={entry.match} />}
+-      </button>
+-    );
++  function open(match: SearchMatch, focusContent = false) {
++    onOpen({ match, query: result?.query, wholeWord: result?.wholeWord ?? false, focusContent });
+   }
+ 
+-  let searchMessage: string | ReactElement | undefined;
++  let message: string | ReactElement | undefined;
+ 
+   if (busy) {
+-    searchMessage = t(($) => $.files.searching);
+-  } else if (status?.kind === "error") {
+-    searchMessage = <ErrorNotice error={status.error} />;
+-  } else if (status?.kind === "cancelled") {
+-    searchMessage = t(($) => $.common.cancelled);
+-  } else if (navigation) {
+-    if (result?.truncated) {
+-      searchMessage = t(($) => $.files.navigationPartialMatches, { count: entries.length });
+-    }
++    message = t(($) => $.files.searching);
++  } else if (error) {
++    message = <ErrorNotice error={error} />;
++  } else if (cancelled) {
++    message = t(($) => $.common.cancelled);
+   } else if (result) {
+-    const count: number = result.matches.length;
++    const count = result.matches.length;
+ 
+     if (result.truncated) {
+-      searchMessage = t(($) => $.files.partialMatches, { count });
+-    } else if (count) {
+-      searchMessage = t(($) => $.files.matches, { count });
++      message = t(($) => $.files.partialMatches, { count });
+     } else {
+-      searchMessage = t(($) => $.files.noMatches);
++      message = count ? t(($) => $.files.matches, { count }) : t(($) => $.files.noMatches);
+     }
+   }
+ 
+-  const navigationBody = navigation && peekVisible && selected && (
+-    <NavigationPeek
+-      deviceId={deviceId}
+-      workspaceId={workspaceId}
+-      visible={contentVisible || mobile}
+-      store={store}
+-      query={navigation.context.query}
+-      origin={{
+-        path: navigation.origin.path,
+-        line: originLocation?.unmapped ? undefined : originLocation?.line,
+-      }}
+-      selected={selected.match}
+-      requestId={selection!.requestId}
+-      missing={selectionMissing}
+-      location={navigation.tracker.entryLocation(selection!.entry.key)}
+-      draftId={selected.draftId}
+-      truncated={nameSearch?.result?.truncated}
+-      index={selectedIndex}
+-      count={navigationEntries.length}
+-      group={selected.group!}
+-      hasNext={nextIndex >= 0}
+-      onPrevious={() => previewAt(selectedIndex - 1)}
+-      onNext={() => previewAt(nextIndex)}
+-      onShowCandidates={showCandidates}
+-      onOpen={() => openDocumentAt(selectedIndex)}
+-      onClose={returnToOrigin}
+-    />
+-  );
+-
+   return (
+-    <>
+-      {navigationHost && navigationBody && createPortal(navigationBody, navigationHost)}
+-      <section
+-        ref={ref}
+-        tabIndex={-1}
+-        className="flex min-h-0 flex-1 flex-col outline-none max-desk:overflow-auto"
+-        aria-label={t(($) => $.files.searchTitle)}
++    <section
++      ref={ref}
++      tabIndex={-1}
++      className="flex min-h-0 flex-1 flex-col outline-none max-desk:overflow-auto"
++      aria-label={t(($) => $.files.searchTitle)}
++    >
++      <div className="flex min-h-10 shrink-0 items-center gap-2 border-b border-border px-2">
++        <IconButton label={t(($) => $.files.backFiles)} onClick={onBack}>
++          <ArrowLeft />
++        </IconButton>
++        <span className="min-w-0 truncate text-xs">
++          {t(($) => $.files.searchWorkspace, { name: workspaceName })}
++        </span>
++      </div>
++      <form
++        className="shrink-0 space-y-3 border-b border-border p-3"
++        onSubmit={(event) => {
++          event.preventDefault();
++          submit();
++        }}
+       >
+-        <div className="flex min-h-10 shrink-0 items-center gap-2 border-b border-border px-2">
+-          <IconButton label={t(($) => $.files.backFiles)} onClick={onBack}>
+-            <ArrowLeft />
+-          </IconButton>
+-          <span className="min-w-0 truncate text-xs">
+-            {t(($) => $.files.searchWorkspace, { name: workspaceName })}
+-          </span>
+-        </div>
+-        {session && (
++        <div className="flex flex-wrap items-center gap-3">
+           <div
+             role="group"
+             aria-label={t(($) => $.files.searchType)}
+-            className="flex flex-wrap gap-1 border-b border-border p-2"
+-          >
+-            <Button
+-              type="button"
+-              variant={view === "manual" ? "outline" : "ghost"}
+-              aria-pressed={view === "manual"}
+-              onClick={search.showSearch}
+-            >
+-              {t(($) => $.files.searchTitle)}
+-            </Button>
+-            <Button
+-              type="button"
+-              variant={view === "navigation" ? "outline" : "ghost"}
+-              aria-pressed={view === "navigation"}
+-              onClick={() => search.showCandidates()}
+-            >
+-              {t(($) => $.files.nameNavigation)}
+-            </Button>
+-          </div>
+-        )}
+-        {!navigation && (
+-          <form
+-            className="shrink-0 space-y-3 border-b border-border p-3"
+-            onSubmit={(event) => {
+-              event.preventDefault();
+-              search.submitSearch();
+-            }}
++            className="inline-flex rounded-md bg-muted p-0.5"
+           >
+-            <div className="flex flex-wrap items-center gap-3">
+-              <div
+-                role="group"
+-                aria-label={t(($) => $.files.searchType)}
+-                className="inline-flex rounded-md bg-muted p-0.5"
++            {(
++              [
++                ["content", t(($) => $.files.content)],
++                ["name", t(($) => $.common.fileName)],
++              ] as const
++            ).map(([value, label]) => (
++              <button
++                key={value}
++                type="button"
++                aria-pressed={mode === value}
++                className={`min-h-8 px-3 text-xs max-desk:min-h-11 ${mode === value ? "rounded bg-background shadow-xs" : "text-muted-foreground"}`}
++                onClick={() => {
++                  if (mode === value) {
++                    return;
++                  }
++
++                  change({ mode: value });
++                }}
+               >
+-                {(
+-                  [
+-                    ["content", t(($) => $.files.content)],
+-                    ["name", t(($) => $.common.fileName)],
+-                  ] as const
+-                ).map(([value, label]) => (
+-                  <button
+-                    key={value}
+-                    type="button"
+-                    aria-pressed={mode === value}
+-                    className={`min-h-8 px-3 text-xs max-desk:min-h-11 ${mode === value ? "rounded bg-background shadow-xs" : "text-muted-foreground"}`}
+-                    onClick={() => {
+-                      if (mode === value) {
+-                        return;
+-                      }
+-
+-                      changeSearch({ mode: value });
+-                    }}
+-                  >
+-                    {label}
+-                  </button>
+-                ))}
+-              </div>
+-              <label className="flex items-center gap-2 text-xs text-muted-foreground max-desk:min-h-11">
+-                <input
+-                  type="checkbox"
+-                  checked={includeIgnored}
+-                  onChange={(event) => {
+-                    changeSearch({ includeIgnored: event.target.checked });
+-                  }}
+-                />
+-                {t(($) => $.files.includeIgnored)}
+-              </label>
+-              {mode === "content" && (
+-                <label className="flex items-center gap-2 text-xs text-muted-foreground max-desk:min-h-11">
+-                  <input
+-                    type="checkbox"
+-                    checked={wholeWord}
+-                    onChange={(event) => {
+-                      changeSearch({ wholeWord: event.target.checked });
+-                    }}
+-                  />
+-                  {t(($) => $.files.wholeWord)}
+-                </label>
+-              )}
+-            </div>
+-            <div className="flex gap-2">
+-              <Input
+-                ref={input}
+-                aria-label={t(($) => $.files.searchQuery)}
+-                autoCapitalize="none"
+-                autoCorrect="off"
+-                spellCheck={false}
+-                value={query}
++                {label}
++              </button>
++            ))}
++          </div>
++          <label className="flex items-center gap-2 text-xs text-muted-foreground max-desk:min-h-11">
++            <input
++              type="checkbox"
++              checked={includeIgnored}
++              onChange={(event) => {
++                change({ includeIgnored: event.target.checked });
++              }}
++            />
++            {t(($) => $.files.includeIgnored)}
++          </label>
++          {mode === "content" && (
++            <label className="flex items-center gap-2 text-xs text-muted-foreground max-desk:min-h-11">
++              <input
++                type="checkbox"
++                checked={wholeWord}
+                 onChange={(event) => {
+-                  changeSearch({ query: event.target.value });
++                  change({ wholeWord: event.target.checked });
+                 }}
+-                className="min-w-0 flex-1"
+               />
+-              <Button type="submit" disabled={disabled || !query}>
+-                <Search />
+-                {t(($) => $.common.search)}
+-              </Button>
+-              {busy && (
+-                <IconButton label={t(($) => $.files.cancelSearch)} onClick={() => cancel("manual")}>
+-                  <X />
+-                </IconButton>
+-              )}
+-            </div>
+-          </form>
+-        )}
+-        {navigation && (
+-          <>
+-            <div className="flex shrink-0 items-center gap-2 border-b border-border px-3 py-2 text-xs text-muted-foreground">
+-              <div className="min-w-0 flex-1">
+-                <div tabIndex={0} className="max-h-24 overflow-auto whitespace-pre-wrap break-all">
+-                  {navigation.context.query}
+-                </div>
+-                {originLocation?.unmapped && (
+-                  <div role="status">{t(($) => $.files.navigationOriginMissing)}</div>
+-                )}
+-                {searchMessage && <div role="status">{searchMessage}</div>}
+-              </div>
+-              {busy ? (
+-                <IconButton
+-                  label={t(($) => $.files.cancelSearch)}
+-                  onClick={() => cancel("navigation")}
+-                >
+-                  <X />
+-                </IconButton>
+-              ) : (
+-                !result && (
+-                  <IconButton
+-                    label={t(($) => $.common.search)}
+-                    disabled={disabled}
+-                    onClick={search.retryNavigation}
+-                  >
+-                    <Search />
+-                  </IconButton>
+-                )
+-              )}
+-            </div>
+-            <div
+-              className="flex shrink-0 border-b border-border bg-background max-desk:sticky max-desk:top-0 max-desk:z-10"
+-              aria-label={t(($) => $.files.navigationResults)}
+-            >
+-              {groups.map((group) => (
+-                <button
+-                  key={group.key}
+-                  type="button"
+-                  className="flex min-h-9 min-w-0 flex-1 items-center justify-center gap-1 px-2 text-xs hover:bg-muted max-desk:min-h-11"
+-                  onClick={() => locateGroup(group.key)}
+-                  title={`${group.label} · ${group.count}`}
+-                >
+-                  <span className="truncate">{group.label}</span>
+-                  <span className="shrink-0 text-muted-foreground">{group.count}</span>
+-                </button>
+-              ))}
+-            </div>
+-          </>
+-        )}
+-        <div
+-          tabIndex={-1}
+-          className="scroll-area min-h-0 flex-1 overflow-auto outline-none max-desk:flex-none max-desk:overflow-visible"
+-        >
+-          {!navigation && searchMessage && (
+-            <div
+-              role="status"
+-              className="border-b border-border px-4 py-2 text-xs text-muted-foreground"
+-            >
+-              {searchMessage}
+-            </div>
++              {t(($) => $.files.wholeWord)}
++            </label>
+           )}
+-          {navigation
+-            ? groups.map((group) => (
+-                <section key={group.key} aria-label={group.label}>
+-                  <h3
+-                    ref={(heading) => {
+-                      groupHeadings.current[group.key] = heading;
+-                    }}
+-                    tabIndex={-1}
+-                    className="border-b border-border bg-muted px-4 py-2 text-xs font-medium outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-primary max-desk:scroll-mt-[45px]"
+-                  >
+-                    {group.label}
+-                  </h3>
+-                  {entries
+-                    .slice(group.start, group.start + group.count)
+-                    .map((entry, index) => renderEntry(entry, group.start + index))}
+-                </section>
+-              ))
+-            : entries.map(renderEntry)}
+         </div>
+-      </section>
+-    </>
++        <div className="flex gap-2">
++          <Input
++            ref={input}
++            aria-label={t(($) => $.files.searchQuery)}
++            autoCapitalize="none"
++            autoCorrect="off"
++            spellCheck={false}
++            value={query}
++            onChange={(event) => {
++              change({ query: event.target.value });
++            }}
++            className="min-w-0 flex-1"
++          />
++          <Button type="submit" disabled={disabled || !query}>
++            <Search />
++            {t(($) => $.common.search)}
++          </Button>
++          {busy && (
++            <IconButton label={t(($) => $.files.cancelSearch)} onClick={() => cancel()}>
++              <X />
++            </IconButton>
++          )}
++        </div>
++      </form>
++      <div
++        tabIndex={-1}
++        className="scroll-area min-h-0 flex-1 overflow-auto outline-none max-desk:flex-none max-desk:overflow-visible"
++      >
++        {message && (
++          <div
++            role="status"
++            className="border-b border-border px-4 py-2 text-xs text-muted-foreground"
++          >
++            {message}
++          </div>
++        )}
++        {result?.matches.map((match, index) => (
++          <button
++            key={index}
++            onClick={() => open(match)}
++            onKeyDown={(event) => {
++              if (
++                event.key !== "Enter" ||
++                event.ctrlKey ||
++                event.altKey ||
++                event.metaKey ||
++                event.shiftKey
++              ) {
++                return;
++              }
++
++              event.preventDefault();
++              open(match, true);
++            }}
++            className="block w-full border-b border-border px-4 py-3 text-left hover:bg-muted"
++          >
++            <span className="flex items-start gap-2 text-xs">
++              <FileIcon path={match.path} size={14} className="mt-0.5" />
++              <span className="min-w-0 break-all">
++                {match.path}
++                {match.line ? `:${match.line}` : ""}
++              </span>
++            </span>
++            {match.text !== undefined && <MatchText match={match} />}
++          </button>
++        ))}
++      </div>
++    </section>
+   );
+ }
+ 
+@@ -556,7 +241,6 @@ function MatchText({ match }: { match: SearchMatch }) {
+     .join("");
+ 
+   const snippetStart = firstMatch - context.length;
+-  // Draft candidates may carry whole lines. Bound displayed context, retaining the entire hit.
+   let snippetEnd = Math.min(text.length, Math.max(snippetStart + 2048, ranges?.[0]?.[1] ?? 0));
+ 
+   if (snippetEnd < text.length && text.codePointAt(snippetEnd - 1)! > 0xffff) {
+diff --git a/packages/web/src/files/file-view.tsx b/packages/web/src/files/file-view.tsx
+new file mode 100644
+index 0000000..9132763
+--- /dev/null
++++ b/packages/web/src/files/file-view.tsx
+@@ -0,0 +1,465 @@
++import { flushSync } from "react-dom";
++import { Menu as MenuPrimitive } from "@base-ui/react/menu";
++import { useTranslation } from "react-i18next";
++import { useEffect, useMemo, useRef, useState, type ReactElement } from "react";
++import {
++  Code,
++  Copy,
++  Download,
++  Eye,
++  FolderOpen,
++  Fullscreen,
++  Minimize2,
++  Minus,
++  MoreHorizontal,
++  Plus,
++  Pencil,
++  Quote,
++  Save,
++  X,
++  RotateCcw,
++  Search,
++  SquareTerminal,
++} from "lucide-react";
++import { Button } from "../components/ui/button";
++import { Menu, MenuContent, MenuItem, MenuTrigger } from "../components/ui/menu";
++import { IconButton } from "../components/icon-button";
++import { FocusCycleButton } from "../components/focus-cycle-button";
++import { ErrorNotice } from "../components/error-notice";
++import { deferredView } from "../components/deferred-view";
++import { ApiError } from "../lib/api";
++import { updateWorkspaceQuery } from "../lib/navigation";
++import { useCopyFeedback } from "../lib/use-copy-feedback";
++import { useMobile } from "../lib/use-mobile";
++import type { useTerminalFocus } from "../terminal/use-terminal-focus";
++import {
++  fileFontSize,
++  maxFileFontPreference,
++  minFileFontPreference,
++  setFileFontPreference,
++  useFileFontPreference,
++} from "./font-size";
++import { codeLineReference } from "./code-line-reference";
++import { downloadFile, type DiskText, type FileTarget } from "./content";
++import { saveEdit, type FileEdit } from "./edit";
++import type { EditorScrollSnapshot } from "./editor-state";
++import { formatBytes } from "./format";
++import type { MarkdownPreviewHandle } from "./markdown-preview";
++import { parentPath } from "./paths";
++import { ReadOnlyReader, type ReaderLocation, type ReadOnlyReaderHandle } from "./read-only-reader";
++import { searchPosition } from "./search-position";
++
++const MarkdownPreview = deferredView(async () => ({
++  default: (await import("./markdown-preview")).MarkdownPreview,
++}));
++
++export interface TextLocation {
++  line: number;
++  range?: [number, number];
++  query?: string;
++  wholeWord?: boolean;
++  byteColumn?: number;
++}
++
++export interface FileReadingView {
++  scrollSnapshot?: EditorScrollSnapshot;
++  preview?: boolean;
++  markdownPosition?: { line: number; offset: number };
++}
++
++function readerLocation(disk: DiskText, location: TextLocation): ReaderLocation {
++  const { line, query = "", range, wholeWord, byteColumn } = location;
++
++  if (!query) {
++    return { line, query, column: 0 };
++  }
++
++  const position = searchPosition(disk.raw, line, query, range?.[0], { wholeWord, byteColumn });
++
++  return { line, query, ...position };
++}
++
++export function FileView({
++  target,
++  disk: latest,
++  view,
++  location,
++  locationRequestId,
++  focusMode,
++  visible,
++  initialEdit,
++  online,
++  onEditChange,
++  onSaved,
++  onOpenEditor,
++}: {
++  target: FileTarget & { deviceName: string; workspaceName: string };
++  disk: DiskText;
++  view: FileReadingView;
++  location?: TextLocation;
++  locationRequestId?: string;
++  focusMode?: ReturnType<typeof useTerminalFocus>;
++  visible: boolean;
++  initialEdit?: FileEdit;
++  online: boolean;
++  onEditChange(edit?: FileEdit): void;
++  onSaved(disk: DiskText): void;
++  onOpenEditor?(line: number): void;
++}): ReactElement {
++  const { t } = useTranslation();
++  const mobile = useMobile();
++  const fontPreference = useFileFontPreference();
++  const fontSize = fileFontSize(mobile, fontPreference);
++  const reader = useRef<ReadOnlyReaderHandle>(null);
++  const markdown = useRef<MarkdownPreviewHandle>(null);
++  const menuActions = useRef<MenuPrimitive.Root.Actions>(null);
++  const [searching, setSearching] = useState(false);
++  const [sourceLine, setSourceLine] = useState<number>();
++  const { copied, error: copyError, copy } = useCopyFeedback();
++  const { path } = target;
++  const [edit, setEdit] = useState(initialEdit);
++  // The text handed to the editor stays fixed during an edit, so typing never echoes back into it.
++  const [shownEdit, setShown] = useState(initialEdit?.text);
++  const [saving, setSaving] = useState(false);
++  const [saveError, setSaveError] = useState<unknown>();
++  // An edit keeps the version it started from on screen, whatever happens on disk meanwhile.
++  const disk = edit?.base ?? latest;
++  const shown = edit ? (shownEdit ?? disk.text) : disk.text;
++  const dirty = !!edit && edit.text !== edit.base.text;
++
++  function changeEdit(next?: FileEdit): void {
++    setEdit(next);
++    onEditChange(next);
++  }
++
++  useEffect(() => {
++    if (!dirty) {
++      return;
++    }
++
++    const warn = (event: BeforeUnloadEvent) => event.preventDefault();
++
++    window.addEventListener("beforeunload", warn);
++
++    return () => window.removeEventListener("beforeunload", warn);
++  }, [dirty]);
++
++  async function save(overwrite = false): Promise<void> {
++    if (!edit || saving) {
++      return;
++    }
++
++    setSaving(true);
++    setSaveError(undefined);
++    try {
++      const saved = await saveEdit(target, edit, overwrite);
++
++      onSaved(saved);
++      changeEdit(undefined);
++    } catch (error) {
++      setSaveError(error);
++    } finally {
++      setSaving(false);
++    }
++  }
++
++  const conflict = saveError instanceof ApiError && saveError.code === "conflict";
++
++  let previewType: "html" | "markdown" | undefined;
++
++  if (/\.html?$/i.test(path)) {
++    previewType = "html";
++  } else if (/\.(md|markdown)$/i.test(path)) {
++    previewType = "markdown";
++  }
++
++  const [previewing, setPreviewing] = useState(!!view.preview);
++  const [seenLocation, setSeenLocation] = useState<string>();
++
++  if (location && seenLocation !== locationRequestId) {
++    setSeenLocation(locationRequestId);
++    setPreviewing(false);
++  }
++
++  const preview = previewing ? previewType : undefined;
++
++  const position = useMemo(() => {
++    if (location) {
++      return readerLocation(disk, location);
++    }
++
++    return sourceLine === undefined ? undefined : { line: sourceLine, query: "", column: 0 };
++  }, [disk, location, sourceLine]);
++
++  function togglePreview(): void {
++    if (preview === "markdown") {
++      setSourceLine(markdown.current?.rememberPosition());
++    }
++
++    view.preview = !preview;
++    setPreviewing(!preview);
++  }
++
++  function findInText(): void {
++    // Release the menu focus lock within the touch gesture so Android can focus the target.
++    flushSync(() => setSearching(true));
++
++    flushSync(() => {
++      menuActions.current?.close();
++      menuActions.current?.unmount();
++    });
++
++    reader.current?.openSearch();
++  }
++
++  function renderText(): ReactElement | false {
++    if (preview === "html") {
++      return (
++        visible && (
++          <iframe
++            title={t(($) => $.files.previewHtml)}
++            className="min-h-0 w-full flex-1 border-0 bg-white"
++            sandbox="allow-scripts"
++            srcDoc={'<!doctype html><base href="about:srcdoc">' + disk.text}
++          />
++        )
++      );
++    }
++
++    if (preview === "markdown") {
++      return (
++        <MarkdownPreview
++          target={target}
++          text={disk.text}
++          ref={markdown}
++          view={view}
++          visible={visible}
++        />
++      );
++    }
++
++    return (
++      visible && (
++        <ReadOnlyReader
++          ref={reader}
++          text={shown}
++          onEdit={edit && !saving ? (text) => changeEdit({ ...edit, text }) : undefined}
++          path={path}
++          label={path}
++          view={view}
++          wrap={previewType === "markdown"}
++          location={position}
++          locationRequestId={locationRequestId ?? String(sourceLine)}
++        />
++      )
++    );
++  }
++
++  const previewLabel =
++    previewType === "html" ? t(($) => $.files.previewHtml) : t(($) => $.files.previewMarkdown);
++
++  return (
++    <div className="flex min-h-0 min-w-0 flex-1 flex-col">
++      <div className="flex min-h-10 shrink-0 flex-wrap items-center justify-end border-b border-border px-1">
++        <span
++          className="min-w-0 flex-1 basis-32 truncate px-2 text-xs max-desk:basis-0 max-desk:text-left max-desk:[direction:rtl]"
++          title={disk.meta.resolvedPath}
++        >
++          <span dir="ltr">{path}</span>
++        </span>
++        <div className="ml-auto flex max-w-full flex-wrap justify-end">
++          {previewType && (
++            <IconButton
++              label={preview ? t(($) => $.files.viewSource) : previewLabel}
++              onClick={togglePreview}
++            >
++              {preview ? <Code /> : <Eye />}
++            </IconButton>
++          )}
++          {!preview && (
++            <IconButton
++              label={t(($) => $.files.copyCodeLineReference)}
++              onPointerDown={(event) => event.preventDefault()}
++              onClick={() => void copy(codeLineReference(target, reader.current!.state()), path)}
++            >
++              <Quote />
++            </IconButton>
++          )}
++          {focusMode && (
++            <FocusCycleButton
++              active={focusMode.active}
++              fullscreen={focusMode.fullscreen}
++              next={focusMode.next}
++              enterFocusLabel={t(($) => $.files.enterFocus)}
++              onClick={focusMode.toggle}
++            />
++          )}
++          {edit ? (
++            <>
++              <IconButton
++                label={t(($) => $.files.discardChanges)}
++                disabled={saving}
++                onClick={() => {
++                  if (!dirty || window.confirm(t(($) => $.files.discardEdit))) {
++                    setSaveError(undefined);
++                    changeEdit(undefined);
++                  }
++                }}
++              >
++                <X />
++              </IconButton>
++              <IconButton
++                label={t(($) => $.files.saveFile)}
++                disabled={saving || !online || !dirty}
++                onClick={() => void save()}
++              >
++                <Save />
++              </IconButton>
++            </>
++          ) : (
++            !preview && (
++              <IconButton
++                label={t(($) => $.files.editSource)}
++                onClick={() => {
++                  setShown(disk.text);
++                  changeEdit({ text: disk.text, base: disk });
++                }}
++              >
++                <Pencil />
++              </IconButton>
++            )
++          )}
++          <Menu
++            actionsRef={menuActions}
++            onOpenChange={(open) => {
++              if (open) {
++                setSearching(false);
++              }
++            }}
++          >
++            <MenuTrigger
++              render={
++                <Button variant="ghost" size="icon" aria-label={t(($) => $.files.moreActions)} />
++              }
++            >
++              <MoreHorizontal />
++            </MenuTrigger>
++            <MenuContent finalFocus={searching ? false : undefined}>
++              {!preview && (
++                <MenuItem closeOnClick={false} onClick={findInText}>
++                  <Search />
++                  {t(($) => $.files.findInReading)}
++                </MenuItem>
++              )}
++              <MenuItem onClick={() => void copy(edit?.text ?? disk.text, path)}>
++                <Copy />
++                {t(($) => $.files.copyText)}
++              </MenuItem>
++              <MenuItem
++                onClick={() =>
++                  updateWorkspaceQuery(target, {
++                    folder: parentPath(path),
++                    reveal: path,
++                    search: undefined,
++                    line: undefined,
++                  })
++                }
++              >
++                <FolderOpen />
++                {t(($) => $.files.openContainingDirectory)}
++              </MenuItem>
++              <MenuItem
++                disabled={!onOpenEditor}
++                onClick={() => onOpenEditor?.(reader.current?.line() ?? 1)}
++              >
++                <SquareTerminal />
++                {t(($) => $.files.editInTerminal)}
++              </MenuItem>
++              <MenuItem disabled={!onOpenEditor} onClick={() => downloadFile(target)}>
++                <Download />
++                {t(($) => $.files.downloadFile)}
++              </MenuItem>
++              {preview !== "html" && (
++                <>
++                  <div className="my-1 border-t border-border" />
++                  <div className="px-2 py-1 text-xs text-muted-foreground" aria-live="polite">
++                    {t(($) => $.files.fontSize, { size: fontSize })}
++                  </div>
++                  <MenuItem
++                    closeOnClick={false}
++                    disabled={fontSize >= maxFileFontPreference}
++                    onClick={() => setFileFontPreference(fontSize + 1)}
++                  >
++                    <Plus />
++                    {t(($) => $.files.fontLarger)}
++                  </MenuItem>
++                  <MenuItem
++                    closeOnClick={false}
++                    disabled={fontSize <= minFileFontPreference}
++                    onClick={() => setFileFontPreference(fontSize - 1)}
++                  >
++                    <Minus />
++                    {t(($) => $.files.fontSmaller)}
++                  </MenuItem>
++                  <MenuItem
++                    closeOnClick={false}
++                    disabled={fontPreference === undefined}
++                    onClick={() => setFileFontPreference(undefined)}
++                  >
++                    <RotateCcw />
++                    {t(($) => $.files.fontDefault)}
++                  </MenuItem>
++                </>
++              )}
++              {focusMode && (focusMode.canFullscreen || focusMode.fullscreen) && (
++                <>
++                  <div className="my-1 border-t border-border" />
++                  <MenuItem onClick={() => void focusMode.toggleFullscreen()}>
++                    {focusMode.fullscreen ? <Minimize2 /> : <Fullscreen />}
++                    {t(($) =>
++                      focusMode.fullscreen ? $.terminal.exitFullscreen : $.terminal.enterFullscreen,
++                    )}
++                  </MenuItem>
++                </>
++              )}
++            </MenuContent>
++          </Menu>
++        </div>
++      </div>
++      {!!copyError && (
++        <div role="alert" className="shrink-0 px-3 py-2 text-xs text-destructive">
++          <ErrorNotice error={copyError.error} />
++        </div>
++      )}
++      {!!saveError && (
++        <div
++          role="alert"
++          className="flex shrink-0 flex-wrap items-center gap-2 px-3 py-2 text-xs text-destructive"
++        >
++          <div className="min-w-0 flex-1">
++            <ErrorNotice error={saveError} />
++          </div>
++          <Button variant="outline" onClick={() => void copy(edit!.text, path)}>
++            {t(($) => $.files.copyText)}
++          </Button>
++          {conflict && (
++            <Button variant="outline" disabled={saving} onClick={() => void save(true)}>
++              {t(($) => $.files.overwriteVersion)}
++            </Button>
++          )}
++        </div>
++      )}
++      {renderText()}
++      <div className="flex min-h-6 shrink-0 flex-wrap items-center justify-between gap-x-3 border-t border-border px-3 text-[11px] text-muted-foreground">
++        <span role="status">
++          {dirty && t(($) => $.files.unsaved)}
++          {copied === path && " " + t(($) => $.common.copied)}
++        </span>
++        <span>
++          {formatBytes(disk.meta.size)} · UTF-8{disk.meta.bom ? " BOM" : ""} ·{" "}
++          {disk.meta.lineEnding?.toUpperCase()}
++        </span>
++      </div>
++    </div>
++  );
++}
+diff --git a/packages/web/src/files/files.tsx b/packages/web/src/files/files.tsx
+index e160a67..bfe168a 100644
+--- a/packages/web/src/files/files.tsx
++++ b/packages/web/src/files/files.tsx
+@@ -1,37 +1,27 @@
+-import { useDeviceDisplayStates } from "../devices/use-device-connection-status";
+ import type { WorkspaceRecord } from "../workspace/memory";
+-import { useEffect, useMemo, useRef, useState, type ReactElement } from "react";
+-import { flushSync } from "react-dom";
++import { useMemo, useState, type ReactElement } from "react";
+ import { useTranslation } from "react-i18next";
+ import type { Device, Workspace } from "@kiteline/shared/protocol";
++import { rpc } from "../lib/api";
++import { newId } from "../lib/id";
+ import {
+   currentRoute,
+   isWorkspaceRoute,
+-  navigationIntent,
++  navigateWorkspace,
+   updateWorkspaceQuery,
+   useRoute,
+ } from "../lib/navigation";
+ import { useMobile } from "../lib/use-mobile";
+-import { useWorkspaceChanges } from "../lib/use-workspace-refresh";
+-import { useRead } from "../lib/use-read";
++import { ErrorNotice } from "../components/error-notice";
+ import type { useTerminalFocus } from "../terminal/use-terminal-focus";
+ import type { FilePage } from "../workspace/pages";
+-import { DraftView, type DraftViewHandle } from "./draft-view";
+-import { useDrafts, type Draft, type DraftStore } from "./drafts";
++import { editorCommand } from "./editor-command";
+ import { FileBrowser } from "./file-browser";
+ import { FileContent } from "./file-content";
+-import {
+-  fileNavigationView,
+-  openFileLocation,
+-  showFile,
+-  useHistoricalFileLocation,
+-} from "./navigation";
+-import type { CodeNavigationRequest } from "./code-navigation";
++import type { TextLocation } from "./file-view";
++import { showFile } from "./navigation";
+ import type { FileAction } from "./operation-dialog";
+ import { parentPath } from "./paths";
+-import { deviceFilesResource } from "./read-resource";
+-import type { TextLocation } from "./text-editor";
+-import type { FileSearchHandle } from "./file-search";
+ import type { FileGitMarkers } from "../git/file-tree-status";
+ 
+ export function Files({
+@@ -42,9 +32,7 @@ export function Files({
+   contentVisible,
+   page,
+   onOpenContent,
+-  onOpenSearch,
+   onResolvePath,
+-  store,
+   onUpload,
+   onOperation,
+   focusMode,
+@@ -59,336 +47,105 @@ export function Files({
+   contentVisible: boolean;
+   page?: FilePage;
+   onOpenContent(focusContent?: boolean): void;
+-  onOpenSearch(): void;
+   onResolvePath(pageId: string, from: string, to: string): void;
+-  store: DraftStore;
+   onUpload(files: File[], folder: string): void;
+   onOperation(action: FileAction, folder: string): void;
+ }): ReactElement {
+-  const displayState = useDeviceDisplayStates();
+   const { t } = useTranslation();
+   const mobile = useMobile();
+   const route = useRoute();
+-  const drafts = useDrafts(store);
+   const target = { deviceId: device.id, workspaceId: workspace.id };
+-  const draft = page && store.find({ ...target, path: page.path }, page.draftId);
+-  const enabled = device.status === "online";
+-  const observing = contentVisible && enabled && !!draft?.path && !draft.operation;
+-
+-  const diskReader = useRead({
+-    read: async (io) => {
+-      if (draft) {
+-        await store.observe(draft, io);
+-      }
+-    },
+-    enabled: observing,
+-    dependencies: [device.id, workspace.id, draft?.id],
+-    resource: deviceFilesResource(device.id),
+-  });
+-
+-  useWorkspaceChanges(device.id, workspace.id, observing, diskReader.handle);
+-  const search = useRef<FileSearchHandle>(null);
+-  const draftView = useRef<DraftViewHandle>(null);
+-  const [navigationHost, setNavigationHost] = useState<HTMLDivElement | null>(null);
+-  const historical = useHistoricalFileLocation();
+-
+-  function showNavigationResults() {
+-    flushSync(() => {
+-      onOpenSearch();
+-      updateWorkspaceQuery(target, { search: true }, { replace: true });
+-    });
+-  }
+-
+-  function navigateName(request: CodeNavigationRequest) {
+-    setPending(undefined);
+-    showNavigationResults();
+-    search.current?.navigateName(request);
+-  }
+-
+-  const [pending, setPending] = useState<{
+-    pageId?: string;
+-    path: string;
+-    position: TextLocation;
+-  }>();
+-
+-  const [appliedHistoricalId, setAppliedHistoricalId] = useState<string>();
+-
+-  const queryLine =
+-    route.query.file === page?.path && route.query.draft === page?.draftId
+-      ? route.query.line
+-      : undefined;
+-
+-  const routeLocation = useMemo(
+-    () => (page?.id && queryLine !== undefined ? { line: queryLine } : undefined),
+-    [page?.id, queryLine],
+-  );
+-
+-  const navigationSession = memory.fileNavigation?.session;
+-  const draftReady = !!draft?.state;
+-
+-  // A location is resolved for this visit only; editing must not repeat its selection or focus.
+-  const historicalPosition = useMemo(() => {
+-    if (!historical || !draftReady || historical.sessionId !== navigationSession?.id) {
+-      return;
+-    }
+-
+-    if (historical.kind === "origin") {
+-      return navigationSession.tracker.originLocation();
+-    }
++  const [found, setFound] = useState<{ path: string; id: string; location: TextLocation }>();
++  const [editError, setEditError] = useState<unknown>();
++  const queryLine = route.query.file === page?.path ? route.query.line : undefined;
+ 
+-    if (historical.kind === "document" && historical.entryKey) {
+-      return navigationSession.tracker.entryLocation(
+-        historical.entryKey,
+-        historical.restoreReading,
+-      );
++  const requested = useMemo(() => {
++    if (queryLine !== undefined) {
++      return { id: `line:${queryLine}`, location: { line: queryLine } };
+     }
+-  }, [historical, navigationSession, draftReady]);
+-
+-  const historicalLocation =
+-    page?.id &&
+-    historical?.deviceId === target.deviceId &&
+-    historical.workspaceId === target.workspaceId &&
+-    historical.path === page.path &&
+-    (!historical.draftId || historical.draftId === page.draftId) &&
+-    historical.requestId !== appliedHistoricalId
+-      ? historicalPosition
+-      : undefined;
+-
+-  const position =
+-    routeLocation ??
+-    historicalLocation ??
+-    (pending?.pageId === page?.id && pending?.path === page?.path ? pending?.position : undefined);
+-
+-  useEffect(() => {
+-    const opened = (event: PopStateEvent) => {
+-      if (navigationIntent(event) !== "view") {
+-        setPending(undefined);
+-      }
+-    };
+ 
+-    window.addEventListener("popstate", opened);
++    return found?.path === page?.path ? found : undefined;
++  }, [queryLine, found, page?.path]);
+ 
+-    return () => window.removeEventListener("popstate", opened);
+-  }, []);
+-
+-  useEffect(() => {
+-    setPending((current) => {
+-      if (!current) {
+-        return current;
+-      }
+-
+-      if (route.query.file !== current.path || route.query.line !== undefined) {
+-        return undefined;
+-      }
+-
+-      if (current.pageId !== undefined) {
+-        return current.pageId === page?.id ? current : undefined;
+-      }
+-
+-      if (page?.path === current.path && route.query.draft === page.draftId && contentVisible) {
+-        return { ...current, pageId: page.id };
+-      }
+-
+-      return current;
+-    });
+-  }, [contentVisible, page, pending, route.query.file, route.query.draft, route.query.line]);
+-
+-  useEffect(() => {
+-    if (!contentVisible || !page || !draft) {
++  function resolvePath(from: string, to: string): void {
++    if (!page || from === to) {
+       return;
+     }
+ 
+-    const target = { deviceId: device.id, workspaceId: workspace.id };
++    onResolvePath(page.id, from, to);
+     const current = currentRoute();
+ 
+     if (
+       current.tool === "files" &&
+       isWorkspaceRoute(current, target) &&
+-      current.query.file === page.path &&
+-      current.query.draft !== draft.id
+-    ) {
+-      updateWorkspaceQuery(target, { file: draft.path, draft: draft.id }, { replace: true });
+-    }
+-  }, [contentVisible, page, draft, device.id, workspace.id]);
+-
+-  function resolvePath(requested: string, actual: string, loadedDraft?: Draft) {
+-    if (!page || page.path !== requested) {
+-      return;
+-    }
+-
+-    if (actual !== requested) {
+-      onResolvePath(page.id, requested, actual);
+-
+-      setPending((current) =>
+-        current?.pageId === page.id && current.path === requested
+-          ? { ...current, path: actual }
+-          : current,
+-      );
+-    }
+-
+-    const current = currentRoute();
+-
+-    if (
+-      current.tool !== "files" ||
+-      !isWorkspaceRoute(current, target) ||
+-      current.query.file !== requested ||
+-      current.query.draft !== page.draftId
++      current.query.file === from
+     ) {
+-      return;
++      updateWorkspaceQuery(target, { file: to, folder: parentPath(to) }, { replace: true });
+     }
+-
+-    updateWorkspaceQuery(
+-      target,
+-      {
+-        file: actual,
+-        draft: loadedDraft?.id,
+-        ...(actual !== requested ? { folder: parentPath(actual) } : {}),
+-      },
+-      { replace: true },
+-    );
+   }
+ 
+-  function renderPageWithoutDraft(): ReactElement {
+-    if (page?.path && !page.draftId) {
+-      return (
+-        <FileContent
+-          key={`${page.id}:${page.path}`}
+-          onResolvePath={resolvePath}
+-          target={{
+-            ...target,
+-            path: page.path,
+-            deviceName: device.name,
+-            workspaceName: workspace.name,
+-          }}
+-          store={store}
+-          active={contentVisible && enabled}
+-        />
+-      );
++  async function edit(path: string, line: number): Promise<void> {
++    setEditError(undefined);
++    try {
++      const session = await rpc(device.id, "sessions.create", {
++        workspaceId: workspace.id,
++        name: path.split("/").at(-1),
++        command: editorCommand(path, line, device.environment?.os),
++      });
++
++      navigateWorkspace(target, "terminal", { session: session.id });
++    } catch (error) {
++      setEditError(error);
+     }
+-
+-    return (
+-      <div className="flex flex-1 items-center justify-center text-sm text-muted-foreground">
+-        {!drafts.some((item) => item.deviceId === device.id && item.workspaceId === workspace.id) &&
+-          t(($) => $.files.selectFiles)}
+-      </div>
+-    );
+   }
+ 
+   return (
+     <FileBrowser
+       memory={memory}
+-      {...{ device, workspace, browsing, contentVisible, store, onUpload, onOperation }}
++      {...{ device, workspace, browsing, contentVisible, onUpload, onOperation }}
+       currentFile={page?.path}
+       gitMarkers={gitMarkers}
+-      onOpenContent={onOpenContent}
+-      searchActionRef={search}
+-      navigationHost={navigationHost}
+-      onShowNavigationResults={showNavigationResults}
+-      onCloseNavigation={() => {
+-        if (!mobile) {
+-          draftView.current?.focus();
+-        }
+-      }}
+-      onOpenFile={(request) => {
+-        onOpenContent(request.focusContent);
+-        if (request.kind === "lookup") {
+-          const destinationDraft = store.find({ ...target, path: request.path }, request.draftId);
+-
+-          openFileLocation(
+-            {
+-              ...target,
+-              path: request.path,
+-              draftId: destinationDraft?.id ?? request.draftId,
+-              entryKey: request.lookup.entryKey,
+-            },
+-            request.lookup.sessionId,
+-          );
+-        } else {
+-          // The open notification consumes the old request before installing this position.
+-          showFile({ ...target, path: request.path }, undefined, request.keepSearch);
+-
+-          setPending(
+-            request.position ? { path: request.path, position: request.position } : undefined,
+-          );
+-        }
++      onOpenFile={({ path, focusContent, location, keepSearch }) => {
++        onOpenContent(focusContent);
++        showFile({ ...target, path }, undefined, keepSearch);
++        setFound(location && { path, id: newId(), location });
+       }}
+     >
+       <section
+         className="flex min-w-0 flex-1 flex-col max-desk:min-h-0 max-desk:overflow-y-auto"
+         aria-label={t(($) => $.files.fileContent)}
+       >
+-        {draft ? (
+-          <DraftView
+-            ref={draftView}
+-            key={draft.id}
+-            {...{ store, draft }}
+-            readError={diskReader.error}
+-            readBusy={diskReader.busy}
+-            onRetryRead={() => void diskReader.refresh()}
+-            focusMode={mobile ? focusMode : undefined}
+-            showTabs={false}
+-            editorVisible={contentVisible}
+-            htmlPreviewVisible={contentVisible && queryLine === undefined && !position}
+-            location={position}
+-            onReadingLocation={
+-              historical?.kind === "document" &&
+-              historical.sessionId === navigationSession?.id &&
+-              historical.path === draft.path &&
+-              (!historical.draftId || historical.draftId === draft.id) &&
+-              historical.entryKey
+-                ? (reading) => {
+-                    const session = memory.fileNavigation?.session;
+-
+-                    if (session?.id === historical.sessionId) {
+-                      session.tracker.captureReading(historical.entryKey!, reading);
+-                    }
+-                  }
+-                : undefined
+-            }
+-            onNavigateName={navigateName}
+-            onOpenContainingDirectory={() =>
+-              updateWorkspaceQuery(
+-                target,
+-                {
+-                  folder: parentPath(draft.path),
+-                  reveal: draft.path,
+-                  search: undefined,
+-                  line: undefined,
+-                },
+-                fileNavigationView(memory),
+-              )
+-            }
+-            onLocationFinished={(applied, focusEditor) => {
+-              setPending((current) => (current?.position === applied ? undefined : current));
+-              if (applied === historicalLocation) {
+-                setAppliedHistoricalId(historical!.requestId);
+-              }
+-
+-              if (!mobile && applied === historicalLocation) {
+-                focusEditor?.();
+-              }
+-
+-              if (applied !== routeLocation || !page) {
+-                return;
+-              }
+-
+-              const current = currentRoute();
+-
+-              if (
+-                current.tool === "files" &&
+-                isWorkspaceRoute(current, target) &&
+-                current.query.file === page.path &&
+-                current.query.line === queryLine
+-              ) {
+-                updateWorkspaceQuery(target, { line: undefined }, { replace: true });
+-              }
++        {!!editError && (
++          <div role="alert" className="px-3 py-2 text-sm text-destructive">
++            <ErrorNotice error={editError} />
++          </div>
++        )}
++        {page ? (
++          <FileContent
++            key={`${page.id}:${page.path}`}
++            target={{
++              ...target,
++              path: page.path,
++              deviceName: device.name,
++              workspaceName: workspace.name,
++            }}
++            view={(page.view ??= {})}
++            edit={page.edit}
++            onEditChange={(edit) => {
++              page.edit = edit;
+             }}
+-            unavailable={!enabled ? t(($) => $.common[displayState(device).text]) : undefined}
++            active={contentVisible}
++            location={requested?.location}
++            locationRequestId={requested?.id}
++            focusMode={mobile ? focusMode : undefined}
++            onResolvePath={resolvePath}
++            onOpenEditor={(line) => void edit(page.path, line)}
+           />
+         ) : (
+-          renderPageWithoutDraft()
++          <div className="flex flex-1 items-center justify-center text-sm text-muted-foreground">
++            {t(($) => $.files.selectFiles)}
++          </div>
+         )}
+-        <div ref={setNavigationHost} className="contents" />
+       </section>
+     </FileBrowser>
+   );
+diff --git a/packages/web/src/files/markdown-preview.tsx b/packages/web/src/files/markdown-preview.tsx
+index 145648c..d5e3f9c 100644
+--- a/packages/web/src/files/markdown-preview.tsx
++++ b/packages/web/src/files/markdown-preview.tsx
+@@ -33,7 +33,7 @@ import { showFile } from "./navigation";
+ import { parentPath } from "./paths";
+ import { workspacePath } from "../lib/navigation";
+ import { useMobile } from "../lib/use-mobile";
+-import type { Draft } from "./drafts";
++import type { FileReadingView } from "./file-view";
+ import { useFileFontSize } from "./font-size";
+ 
+ const MermaidDiagram = deferredView(async () => ({
+@@ -204,7 +204,7 @@ export function MarkdownPreview({
+ }: {
+   target: FileTarget;
+   text: string;
+-  view: Draft["view"];
++  view: FileReadingView;
+   visible: boolean;
+   ref?: Ref<MarkdownPreviewHandle>;
+ }): ReactElement {
+diff --git a/packages/web/src/files/name-dialog.tsx b/packages/web/src/files/name-dialog.tsx
+index 1d10d85..0c9a2b8 100644
+--- a/packages/web/src/files/name-dialog.tsx
++++ b/packages/web/src/files/name-dialog.tsx
+@@ -22,7 +22,6 @@ export function FileNameDialog({
+   workspaceId,
+   targetOS,
+   action,
+-  blocked,
+   rename,
+   onClose,
+   onDone,
+@@ -31,7 +30,6 @@ export function FileNameDialog({
+   workspaceId: string;
+   targetOS: AgentEnvironment["os"] | undefined;
+   action: NameAction;
+-  blocked: boolean;
+   rename: (path: string, name: string) => Promise<{ from: string; to: string }>;
+   onClose: () => void;
+   onDone: (result: { from?: string; to: string }) => void;
+@@ -58,10 +56,6 @@ export function FileNameDialog({
+ 
+   async function submit(event: React.FormEvent): Promise<void> {
+     event.preventDefault();
+-    if (blocked) {
+-      return;
+-    }
+-
+     try {
+       checkEntryName(name, targetOS);
+     } catch {
+@@ -134,17 +128,12 @@ export function FileNameDialog({
+                 <ErrorNotice error={error} />
+               </div>
+             )}
+-            {blocked && (
+-              <p role="status" className="text-sm">
+-                {t(($) => $.files.saving)}
+-              </p>
+-            )}
+           </div>
+           <DialogFooter>
+             <Button variant="outline" disabled={busy} onClick={onClose}>
+               {t(($) => $.common.cancel)}
+             </Button>
+-            <Button type="submit" disabled={busy || blocked}>
++            <Button type="submit" disabled={busy}>
+               {busy ? t(($) => $.common.processing) : title}
+             </Button>
+           </DialogFooter>
+diff --git a/packages/web/src/files/navigation-candidates.ts b/packages/web/src/files/navigation-candidates.ts
+deleted file mode 100644
+index 07b6ed4..0000000
+diff --git a/packages/web/src/files/navigation-peek.tsx b/packages/web/src/files/navigation-peek.tsx
+deleted file mode 100644
+index eb53240..0000000
+diff --git a/packages/web/src/files/navigation-query.ts b/packages/web/src/files/navigation-query.ts
+deleted file mode 100644
+index c4c0ec4..0000000
+diff --git a/packages/web/src/files/navigation-tracker.ts b/packages/web/src/files/navigation-tracker.ts
+deleted file mode 100644
+index 03fbf0f..0000000
+diff --git a/packages/web/src/files/navigation.ts b/packages/web/src/files/navigation.ts
+index f7e665e..4243cb9 100644
+--- a/packages/web/src/files/navigation.ts
++++ b/packages/web/src/files/navigation.ts
+@@ -1,186 +1,13 @@
+-import { useEffect, useState } from "react";
+-import { newId } from "../lib/id";
+-import type { WorkspaceRecord } from "../workspace/memory";
+-import {
+-  currentRoute,
+-  isWorkspaceRoute,
+-  navigateWorkspace,
+-  navigationIntent,
+-  notifyNavigation,
+-  workspaceDestination,
+-  updateWorkspaceQuery,
+-  type NavigationOptions,
+-  type WorkspaceTarget,
+-} from "../lib/navigation";
+-import type { Draft } from "./drafts";
++import { navigateWorkspace } from "../lib/navigation";
+ import { parentPath } from "./paths";
+ import type { FileTarget } from "./content";
+ 
+-export function fileNavigationView(memory: WorkspaceRecord): NavigationOptions {
+-  return { intent: "view", replace: !!memory.fileNavigation };
+-}
+-
+ export function showFile(target: FileTarget, line?: number, keepSearch = false) {
+   navigateWorkspace(target, "files", {
+     file: target.path,
+     line,
+     folder: parentPath(target.path),
+-    draft: undefined,
+     search: keepSearch || undefined,
+     reveal: undefined,
+   });
+ }
+-
+-export function showDraft(draft: Draft, options: NavigationOptions = {}) {
+-  navigateWorkspace(
+-    draft,
+-    "files",
+-    {
+-      file: draft.path || undefined,
+-      line: undefined,
+-      draft: draft.id,
+-      folder: draft.path ? parentPath(draft.path) : draft.untitled?.folder,
+-      search: undefined,
+-      reveal: undefined,
+-    },
+-    options,
+-  );
+-}
+-
+-export function syncDraftPath(draft: Draft) {
+-  const route = currentRoute();
+-
+-  if (
+-    isWorkspaceRoute(route, draft) &&
+-    route.query.draft === draft.id &&
+-    route.query.file !== (draft.path || undefined)
+-  ) {
+-    updateWorkspaceQuery(
+-      draft,
+-      {
+-        file: draft.path || undefined,
+-        folder: draft.path ? parentPath(draft.path) : draft.untitled?.folder,
+-      },
+-      { replace: true },
+-    );
+-  }
+-}
+-
+-export interface HistoricalFileLocation extends FileTarget {
+-  draftId?: string;
+-  sessionId: string;
+-  kind: "origin" | "preview" | "document";
+-  entryKey?: string;
+-}
+-
+-type FileNavigationDestination = FileTarget & { draftId?: string; entryKey: string };
+-
+-function locationRequest(restoreReading: boolean) {
+-  const location = history.state?.fileNavigation as HistoricalFileLocation | undefined;
+-
+-  return location && { ...location, requestId: newId(), restoreReading };
+-}
+-
+-export function useHistoricalFileLocation() {
+-  const [location, setLocation] = useState(() => locationRequest(true));
+-
+-  useEffect(() => {
+-    const listener = (event: PopStateEvent) => {
+-      const intent = navigationIntent(event);
+-
+-      if (intent !== "view") {
+-        setLocation(locationRequest(intent !== "lookup"));
+-      }
+-    };
+-
+-    window.addEventListener("popstate", listener);
+-
+-    return () => window.removeEventListener("popstate", listener);
+-  }, []);
+-
+-  return location;
+-}
+-
+-export function beginFileNavigation(
+-  target: WorkspaceTarget,
+-  navigation: { id: string; origin: { path: string; draftId: string } },
+-) {
+-  const { origin } = navigation;
+-
+-  const fileNavigation: HistoricalFileLocation = {
+-    ...target,
+-    path: origin.path,
+-    draftId: origin.draftId,
+-    sessionId: navigation.id,
+-    kind: "origin",
+-  };
+-
+-  history.replaceState({ ...history.state, fileNavigation }, "");
+-}
+-
+-export function clearFileNavigationHistory() {
+-  if (!history.state?.fileNavigation) {
+-    return;
+-  }
+-
+-  const state = { ...history.state };
+-
+-  delete state.fileNavigation;
+-  history.replaceState(state, "");
+-}
+-
+-function enterFileNavigation(
+-  sessionId: string,
+-  entryKey: string,
+-  destination?: FileNavigationDestination,
+-) {
+-  const current = history.state?.fileNavigation as HistoricalFileLocation;
+-
+-  const fileNavigation: HistoricalFileLocation = {
+-    ...(destination ?? current),
+-    sessionId,
+-    entryKey,
+-    kind: destination ? "document" : "preview",
+-  };
+-
+-  const path = destination
+-    ? workspaceDestination(destination, "files", {
+-        file: destination.path,
+-        draft: destination.draftId,
+-        line: undefined,
+-        folder: parentPath(destination.path),
+-        reveal: undefined,
+-      })
+-    : undefined;
+-
+-  const state = { ...(destination ? {} : history.state), fileNavigation };
+-
+-  // One origin entry plus one candidate slot: the first candidate pushes, later ones replace.
+-  if (current?.sessionId === sessionId && current.kind !== "origin") {
+-    history.replaceState(state, "", path);
+-  } else {
+-    history.pushState(state, "", path);
+-  }
+-
+-  notifyNavigation("lookup");
+-}
+-
+-export function previewFileLocation(sessionId: string, entryKey: string) {
+-  enterFileNavigation(sessionId, entryKey);
+-}
+-
+-export function openFileLocation(destination: FileNavigationDestination, sessionId: string) {
+-  enterFileNavigation(sessionId, destination.entryKey, destination);
+-}
+-
+-export function returnToFileOrigin(sessionId: string) {
+-  const current = history.state?.fileNavigation as HistoricalFileLocation | undefined;
+-
+-  if (current?.sessionId !== sessionId || current.kind === "origin") {
+-    return false;
+-  }
+-
+-  history.back();
+-
+-  return true;
+-}
+diff --git a/packages/web/src/files/open-files.tsx b/packages/web/src/files/open-files.tsx
+deleted file mode 100644
+index 5fb8e81..0000000
+diff --git a/packages/web/src/files/operation-dialog.tsx b/packages/web/src/files/operation-dialog.tsx
+index 1706abb..4916436 100644
+--- a/packages/web/src/files/operation-dialog.tsx
++++ b/packages/web/src/files/operation-dialog.tsx
+@@ -26,8 +26,7 @@ import { childPath } from "./paths";
+ import { formatBytes } from "./format";
+ import { FileTargetActions, FileTargetConflictDialog } from "./conflict-dialog";
+ import type { WorkspaceTarget } from "../lib/navigation";
+-import { useDrafts, type DraftStore } from "./drafts";
+-import { blockedBySave, operateFiles } from "./actions";
++import { operateFiles } from "./actions";
+ import { deviceFilesResource } from "./read-resource";
+ 
+ export interface FileAction {
+@@ -54,7 +53,6 @@ export function FileOperationDialog({
+   workspaceName,
+   action,
+   folder,
+-  store,
+   onClose,
+   onResult,
+ }: {
+@@ -64,14 +62,11 @@ export function FileOperationDialog({
+   workspaceName: string;
+   action: FileAction;
+   folder: string;
+-  store: DraftStore;
+   onClose: () => void;
+   onResult: (items: FileItemResult[]) => void;
+ }): ReactElement {
+   const { t } = useTranslation();
+ 
+-  useDrafts(store); // Re-render when save state changes the permitted file operations.
+-
+   const [rows, setRows] = useState<Row[]>(() =>
+     action.entries.map((entry) => ({
+       entry,
+@@ -185,8 +180,6 @@ export function FileOperationDialog({
+     expectedTargetVersion: row.version,
+   }));
+ 
+-  const savingConflict = blockedBySave(store, { deviceId, workspaceId }, action.kind, pendingItems);
+-
+   function updateRow(row: Row, values: Partial<Row>): void {
+     edited.current = true;
+     suggestions.stop();
+@@ -208,13 +201,10 @@ export function FileOperationDialog({
+     setRows((old) => old.map((row) => (editable(row) ? { ...row, result: undefined } : row)));
+     setProgress({ phase: "queued" });
+     try {
+-      const result = await operateFiles(
+-        store,
+-        { deviceId, workspaceId },
+-        action.kind,
+-        pendingItems,
+-        { id: request.id, signal: request.controller.signal },
+-      );
++      const result = await operateFiles({ deviceId, workspaceId }, action.kind, pendingItems, {
++        id: request.id,
++        signal: request.controller.signal,
++      });
+ 
+       if (!alive.current) {
+         return;
+@@ -323,11 +313,6 @@ export function FileOperationDialog({
+               {deviceName} / {workspaceName} / {folder}
+             </p>
+           </DialogHeader>
+-          {savingConflict && (
+-            <p role="status" className="px-4 text-sm">
+-              {t(($) => $.files.saving)}
+-            </p>
+-          )}
+           <div className="scroll-area min-h-0 space-y-3 overflow-auto p-4">
+             {action.kind === "delete" ? (
+               !rows.some((row) => row.result) && (
+@@ -447,7 +432,7 @@ export function FileOperationDialog({
+             {!busy && !!pending.length && (
+               <Button
+                 variant={action.kind === "delete" ? "destructive" : "default"}
+-                disabled={conflictBusy || savingConflict}
++                disabled={conflictBusy}
+                 onClick={() => void run()}
+               >
+                 <Icon />
+diff --git a/packages/web/src/files/read-only-reader.tsx b/packages/web/src/files/read-only-reader.tsx
+index c013e3f..8083c74 100644
+--- a/packages/web/src/files/read-only-reader.tsx
++++ b/packages/web/src/files/read-only-reader.tsx
+@@ -10,15 +10,9 @@ import {
+   type Ref,
+   type ReactElement,
+ } from "react";
+-import {
+-  Compartment,
+-  EditorSelection,
+-  EditorState,
+-  Text,
+-  type Transaction,
+-} from "@codemirror/state";
++import { Compartment, EditorSelection, EditorState, Text } from "@codemirror/state";
+ import { EditorView, drawSelection, keymap, lineNumbers } from "@codemirror/view";
+-import { standardKeymap } from "@codemirror/commands";
++import { history, historyKeymap, indentWithTab, standardKeymap } from "@codemirror/commands";
+ import { syntaxHighlighting } from "@codemirror/language";
+ import { openSearchPanel, SearchQuery, searchKeymap, setSearchQuery } from "@codemirror/search";
+ import { classHighlighter } from "@lezer/highlight";
+@@ -33,6 +27,7 @@ import {
+   scrollSnapshot,
+   scrollTarget,
+   selectionForDocument,
++  type EditorScrollSnapshot,
+ } from "./editor-state";
+ import { editorPhrases } from "./editor-locale";
+ import { getFileFontSize, useFileFontSize } from "./font-size";
+@@ -47,7 +42,9 @@ export interface ReaderLocation {
+ 
+ export interface ReadOnlyReaderHandle {
+   openSearch(): void;
+-  applyTransactions(transactions: readonly Transaction[]): void;
++  state(): EditorState;
++  /** The first selected line, or the first visible one while nothing is selected. */
++  line(): number;
+ }
+ 
+ export function ReadOnlyReader({
+@@ -56,6 +53,9 @@ export function ReadOnlyReader({
+   label,
+   location,
+   locationRequestId,
++  view: reading,
++  wrap,
++  onEdit,
+   ref,
+ }: {
+   text: string | Text;
+@@ -63,6 +63,10 @@ export function ReadOnlyReader({
+   label: string;
+   location?: ReaderLocation;
+   locationRequestId?: string;
++  view: { scrollSnapshot?: EditorScrollSnapshot };
++  wrap: boolean;
++  /** Makes the text editable and reports every change. */
++  onEdit?(text: string): void;
+   ref?: Ref<ReadOnlyReaderHandle>;
+ }): ReactElement {
+   const { t, i18n } = useTranslation();
+@@ -80,6 +84,7 @@ export function ReadOnlyReader({
+   const view = useRef<EditorView>(undefined);
+   const [appearance] = useState(() => new Compartment());
+   const [phrases] = useState(() => new Compartment());
++  const [editing] = useState(() => new Compartment());
+   const [language] = useState(() => new Compartment());
+   const resourceRetry = useResourceRetry();
+   const [languageError, setLanguageError] = useState<unknown>();
+@@ -100,8 +105,7 @@ export function ReadOnlyReader({
+         extensions: [
+           editorTheme,
+           editorScrollRestoration,
+-          EditorState.readOnly.of(true),
+-          EditorView.editable.of(false),
++          editing.of([]),
+           lineNumbers(),
+           drawSelection(),
+           syntaxHighlighting(classHighlighter),
+@@ -114,8 +118,12 @@ export function ReadOnlyReader({
+           appearance.of([]),
+           phrases.of([]),
+           language.of([]),
++          wrap ? EditorView.lineWrapping : [],
+         ],
+       }),
++      scrollTo: reading.scrollSnapshot
++        ? scrollTarget(initialDocument, reading.scrollSnapshot)
++        : undefined,
+     });
+ 
+     editor.dom.style.fontSize = `${getFileFontSize(isMobile())}px`;
+@@ -123,10 +131,36 @@ export function ReadOnlyReader({
+     sourceDoc.current = initialDocument;
+ 
+     return () => {
++      reading.scrollSnapshot = scrollSnapshot(editor);
+       editor.destroy();
+       view.current = undefined;
+     };
+-  }, [path, appearance, phrases, language]);
++  }, [path, wrap, reading, appearance, phrases, editing, language]);
++
++  const reportEdit = useEffectEvent((text: string) => onEdit?.(text));
++  const editable = !!onEdit;
++
++  useLayoutEffect(() => {
++    view.current?.dispatch({
++      effects: editing.reconfigure(
++        editable
++          ? [
++              history(),
++              keymap.of([...historyKeymap, indentWithTab]),
++              EditorView.updateListener.of((update) => {
++                if (update.docChanged) {
++                  reportEdit(update.state.doc.toString());
++                }
++              }),
++            ]
++          : [EditorState.readOnly.of(true), EditorView.editable.of(false)],
++      ),
++    });
++
++    if (editable && !isMobile()) {
++      view.current?.focus();
++    }
++  }, [path, wrap, editing, editable]);
+ 
+   useLayoutEffect(() => {
+     const editor = view.current;
+@@ -154,22 +188,12 @@ export function ReadOnlyReader({
+           openSearchPanel(view.current);
+         }
+       },
+-      applyTransactions(transactions) {
+-        const editor = view.current;
+-        const first = transactions[0];
+-
+-        if (!editor || !first || first.startState.doc !== sourceDoc.current) {
+-          return;
+-        }
+-
+-        let changes = first.changes;
+-
+-        for (const transaction of transactions.slice(1)) {
+-          changes = changes.compose(transaction.changes);
+-        }
++      state: () => view.current!.state,
++      line() {
++        const editor = view.current!;
++        const { from, empty } = editor.state.selection.main;
+ 
+-        editor.dispatch({ changes, effects: editor.scrollSnapshot().map(changes) });
+-        sourceDoc.current = transactions[transactions.length - 1]!.newDoc;
++        return empty ? (scrollSnapshot(editor)?.line ?? 1) : editor.state.doc.lineAt(from).number;
+       },
+     }),
+     [],
+diff --git a/packages/web/src/files/save-draft-dialog.tsx b/packages/web/src/files/save-draft-dialog.tsx
+deleted file mode 100644
+index 36ce837..0000000
+diff --git a/packages/web/src/files/search-position.ts b/packages/web/src/files/search-position.ts
+index 1a1cada..720e6ba 100644
+--- a/packages/web/src/files/search-position.ts
++++ b/packages/web/src/files/search-position.ts
+@@ -1,25 +1,18 @@
+-import type { Text } from "@codemirror/state";
+-import type { Change } from "@codemirror/merge";
+-
+ type Position = { line: number; column: number };
+ 
+ type SearchCoordinates = { byteColumn?: number; wholeWord?: boolean };
+ 
+ // Content search results use ripgrep's coordinates: LF line numbers and UTF-16 columns in that
+ // raw line. The editor also breaks lines at lone CRs (docs/design/files.md#文本格式), so map them
+-// through the draft's raw base text. Without a column, because the hit lies beyond the returned
++// through the raw disk text. Without a column, because the hit lies beyond the returned
+ // snippet, use rg's byte column so the browser does not repeat its Unicode word-boundary rules.
+ export function searchPosition(
+   raw: string,
+   line: number,
+   query: string,
+   column?: number,
+-  coordinates: SearchCoordinates = {},
+-) {
+-  return searchPositionFinder(raw)(line, query, column, coordinates);
+-}
+-
+-export function searchPositionFinder(raw: string) {
++  { byteColumn, wholeWord = false }: SearchCoordinates = {},
++): Position | undefined {
+   if (raw.startsWith("\uFEFF")) {
+     raw = raw.slice(1);
+   }
+@@ -36,115 +29,56 @@ export function searchPositionFinder(raw: string) {
+     }
+   }
+ 
+-  return (
+-    line: number,
+-    query: string,
+-    column?: number,
+-    { byteColumn, wholeWord = false }: SearchCoordinates = {},
+-  ): Position | undefined => {
+-    if (!query) {
+-      return;
+-    }
+-
+-    const start = rawLines[line - 1];
+-
+-    if (start === undefined) {
+-      return;
+-    }
+-
+-    const rawLine = raw.slice(
+-      start,
+-      rawLines[line] === undefined ? undefined : rawLines[line]! - 1,
+-    );
+-
+-    let offset = column;
++  if (!query) {
++    return;
++  }
+ 
+-    if (offset === undefined && byteColumn !== undefined) {
+-      const bytes = new TextEncoder().encode(rawLine);
++  const start = rawLines[line - 1];
+ 
+-      if (byteColumn > bytes.length) {
+-        return;
+-      }
++  if (start === undefined) {
++    return;
++  }
+ 
+-      offset = new TextDecoder().decode(bytes.subarray(0, byteColumn)).length;
+-    }
++  const rawLine = raw.slice(start, rawLines[line] === undefined ? undefined : rawLines[line]! - 1);
+ 
+-    // Substring searches can locate their first hit; whole-word searches require rg coordinates.
+-    if (offset === undefined) {
+-      if (wholeWord) {
+-        return;
+-      }
++  let offset = column;
+ 
+-      offset = rawLine.indexOf(query);
+-    }
++  if (offset === undefined && byteColumn !== undefined) {
++    const bytes = new TextEncoder().encode(rawLine);
+ 
+-    if (offset < 0) {
++    if (byteColumn > bytes.length) {
+       return;
+     }
+ 
+-    const absolute = start + offset;
+-    let low = 0;
+-    let high = editorLines.length;
+-
+-    while (low + 1 < high) {
+-      const middle = (low + high) >>> 1;
++    offset = new TextDecoder().decode(bytes.subarray(0, byteColumn)).length;
++  }
+ 
+-      if (editorLines[middle]! <= absolute) {
+-        low = middle;
+-      } else {
+-        high = middle;
+-      }
++  // Substring searches can locate their first hit; whole-word searches require rg coordinates.
++  if (offset === undefined) {
++    if (wholeWord) {
++      return;
+     }
+ 
+-    return { line: low + 1, column: absolute - editorLines[low]! };
+-  };
+-}
++    offset = rawLine.indexOf(query);
++  }
+ 
+-// Both texts use the editor's normalized line endings. Map only an unchanged hit;
+-// a changed interval still uses the caller's existing in-file Find fallback.
+-export function mapSearchPosition(
+-  base: Text,
+-  current: Text,
+-  position: Position | undefined,
+-  query: string,
+-  changes: readonly Change[],
+-) {
+-  if (!position) {
++  if (offset < 0) {
+     return;
+   }
+ 
+-  return searchPositionMapper(base, current, changes)(position, query);
+-}
+-
+-export function searchPositionMapper(base: Text, current: Text, changes: readonly Change[]) {
+-  return (position: Position | undefined, query: string): Position | undefined => {
+-    if (!position || position.line > base.lines) {
+-      return;
+-    }
+-
+-    const line = base.line(position.line);
+-    const from = line.from + position.column;
+-    const to = from + query.length;
+-
+-    if (position.column > line.length || base.sliceString(from, to) !== query) {
+-      return;
+-    }
++  const absolute = start + offset;
++  let low = 0;
++  let high = editorLines.length;
+ 
+-    let offset = 0;
++  while (low + 1 < high) {
++    const middle = (low + high) >>> 1;
+ 
+-    for (const change of changes) {
+-      if (change.toA <= from) {
+-        offset = change.toB - change.toA;
+-      } else if (change.fromA < to) {
+-        return;
+-      } else {
+-        break;
+-      }
++    if (editorLines[middle]! <= absolute) {
++      low = middle;
++    } else {
++      high = middle;
+     }
++  }
+ 
+-    const mapped = from + offset;
+-    const mappedLine = current.lineAt(mapped);
+-
+-    return { line: mappedLine.number, column: mapped - mappedLine.from };
+-  };
++  return { line: low + 1, column: absolute - editorLines[low]! };
+ }
+diff --git a/packages/web/src/files/text-diff.ts b/packages/web/src/files/text-diff.ts
+deleted file mode 100644
+index dbd0294..0000000
+diff --git a/packages/web/src/files/text-editor.tsx b/packages/web/src/files/text-editor.tsx
+deleted file mode 100644
+index c6d5e04..0000000
+diff --git a/packages/web/src/files/use-disk-check.tsx b/packages/web/src/files/use-disk-check.tsx
+deleted file mode 100644
+index 00a7f6b..0000000
+diff --git a/packages/web/src/files/use-file-search.ts b/packages/web/src/files/use-file-search.ts
+index c65b193..0641760 100644
+--- a/packages/web/src/files/use-file-search.ts
++++ b/packages/web/src/files/use-file-search.ts
+@@ -1,450 +1,105 @@
+-import {
+-  useEffect,
+-  useEffectEvent,
+-  useLayoutEffect,
+-  useRef,
+-  useState,
+-  useSyncExternalStore,
+-} from "react";
+-import type { SearchResult } from "@kiteline/shared/protocol";
+-import { rpc } from "../lib/api";
++import { useLayoutEffect, useRef, useState } from "react";
+ import { browserConnection } from "../lib/browser-connection";
+-import { newId } from "../lib/id";
+-import { currentRoute, isWorkspaceRoute, navigationIntent } from "../lib/navigation";
+-import type { CodeNavigationRequest, NavigationSearchEntry } from "./code-navigation";
+-import type { DraftStore } from "./drafts";
+ import {
+   cancelFileSearch,
+   changeFileSearch,
+-  endFileNavigation,
+   submitFileSearch,
+   restoreFileSearch,
+   resumeUnavailableFileSearch,
+   type FileSearchInput,
+   type FileSearchMemory,
+   type FileSearchState,
+-  type FileSearchView,
+-  type NavigationSession,
+-  type OpenSearchEntry,
+-  type FileNavigationState,
+ } from "./file-search-state";
+-import { beginFileNavigation, previewFileLocation, returnToFileOrigin } from "./navigation";
+-import { NavigationTracker } from "./navigation-tracker";
+ import { useRead } from "../lib/use-read";
+-import { deviceFilesResource } from "./read-resource";
+-import type { ReadOptions } from "../lib/read-controller";
+ import { manualSearchOptions } from "./manual-search";
+ 
+-const emptyNavigationEntries: NavigationSearchEntry[] = [];
+-const emptyNavigationSnapshot = () => emptyNavigationEntries;
+-const subscribeEmptyNavigation = () => () => {};
+-
+-type SearchStatus = { kind: "cancelled" } | { kind: "error"; error: unknown };
+-
+-interface SearchActivity {
+-  busy: boolean;
+-  status?: SearchStatus;
+-}
+-
+ export function useFileSearch({
+   memory,
+   deviceId,
+   workspaceId,
+-  store,
+-  onOpen,
+-  onShowContent,
+   active,
+   disabled,
+-  contentVisible,
+-  mobile,
+ }: {
+   memory: FileSearchMemory;
+   deviceId: string;
+   workspaceId: string;
+-  store: DraftStore;
+-  onOpen: OpenSearchEntry;
+-  onShowContent(): void;
+   active: boolean;
+   disabled: boolean;
+-  contentVisible: boolean;
+-  mobile: boolean;
+ }): {
+-  manual: FileSearchState;
+-  nameSearch: FileNavigationState | undefined;
+-  session: NavigationSession | undefined;
+-  view: FileSearchView;
+-  peekVisible: boolean;
+-  activity: SearchActivity;
+-  entries: NavigationSearchEntry[];
+-  showSearch(): void;
+-  showCandidates(hidePreview?: boolean): void;
+-  previewAt(index: number): void;
+-  openDocumentAt(index: number): void;
+-  returnToOrigin(): boolean;
+-  changeSearch(changes: Partial<FileSearchInput>): void;
+-  cancel(owner: FileSearchView): void;
+-  submitSearch(): void;
+-  retryNavigation(): void;
+-  navigateName(request: CodeNavigationRequest): void;
++  search: FileSearchState;
++  busy: boolean;
++  cancelled: boolean;
++  error: unknown;
++  change(changes: Partial<FileSearchInput>): void;
++  cancel(): void;
++  submit(): void;
+ } {
+-  const [manual, setManual] = useState<FileSearchState>(() => {
+-    const state = memory.fileSearch ?? {
+-      input: { mode: "content", query: "", includeIgnored: false, wholeWord: false },
+-    };
+-
+-    return restoreFileSearch(state, {
+-      generation: browserConnection.snapshot().connectionGeneration,
+-      deviceAvailable: !disabled,
+-    });
+-  });
+-
+-  const [nameSearch, setNameSearch] = useState(memory.fileNavigation);
+-  const [view, setView] = useState<FileSearchView>(memory.fileSearchView ?? "manual");
+-  const session = nameSearch?.session;
+-
+-  const [peekVisible, setPeekVisible] = useState(
+-    !!session &&
+-      history.state?.fileNavigation?.sessionId === session.id &&
+-      history.state.fileNavigation.kind === "preview",
++  const [search, setSearch] = useState<FileSearchState>(() =>
++    restoreFileSearch(
++      memory.fileSearch ?? {
++        input: { mode: "content", query: "", includeIgnored: false, wholeWord: false },
++      },
++      {
++        generation: browserConnection.snapshot().connectionGeneration,
++        deviceAvailable: !disabled,
++      },
++    ),
+   );
+ 
+-  const [cancelled, setCancelled] = useState(new Set<FileSearchView>());
+-
+-  const entries = useSyncExternalStore(
+-    session?.tracker.subscribe ?? subscribeEmptyNavigation,
+-    session?.tracker.snapshot ?? emptyNavigationSnapshot,
+-  );
++  const [cancelled, setCancelled] = useState(false);
++  const state = useRef(search);
++  const submission = search.submission;
++  const previouslyDisabled = useRef(disabled);
++  const latestDisabled = useRef(disabled);
+ 
+-  const manualState = useRef(manual);
++  latestDisabled.current = disabled;
+ 
+-  manualState.current = manual;
+-  const manuallyCancelled = cancelled.has("manual");
+-  const currentSubmission = manual.submission;
+-  const previouslyDisabled = useRef(disabled);
++  function store(next: FileSearchState): void {
++    state.current = next;
++    memory.fileSearch = next;
++    setSearch(next);
++  }
+ 
+   useLayoutEffect(() => {
+     const deviceReturned = previouslyDisabled.current && !disabled;
+ 
+     previouslyDisabled.current = disabled;
+-    if (!deviceReturned || currentSubmission?.status !== "unavailable") {
+-      return;
+-    }
++    if (deviceReturned && submission?.status === "unavailable") {
++      const next = resumeUnavailableFileSearch(state.current);
+ 
+-    const next = resumeUnavailableFileSearch(manualState.current);
+-
+-    manualState.current = next;
+-    memory.fileSearch = next;
+-    setManual(next);
+-  }, [disabled, currentSubmission, memory]);
+-
+-  const latestDisabled = useRef(disabled);
+-
+-  latestDisabled.current = disabled;
++      state.current = next;
++      memory.fileSearch = next;
++      setSearch(next);
++    }
++  }, [disabled, submission, memory]);
+ 
+-  const manualRead = useRead(
++  const read = useRead(
+     manualSearchOptions({
+       deviceId,
+       workspaceId,
+-      state: manual,
+-      enabled: active && !disabled && view === "manual" && !manuallyCancelled,
+-      current: () => manualState.current,
++      state: search,
++      enabled: active && !disabled && !cancelled,
++      current: () => state.current,
+       connectionGeneration: () => browserConnection.snapshot().connectionGeneration,
+       unavailable: () => latestDisabled.current,
+-      reading: (): boolean => manualRead.handle.snapshot().busy,
+-      receive(next) {
+-        manualState.current = next;
+-        memory.fileSearch = next;
+-        setManual(next);
+-      },
++      reading: (): boolean => read.handle.snapshot().busy,
++      receive: store,
+     }),
+   );
+ 
+-  function navigationOptions({
+-    session: nextSession,
+-    cancelled: isCancelled,
+-  }: {
+-    session: NavigationSession | undefined;
+-    cancelled: boolean;
+-  }): ReadOptions<SearchResult | undefined> {
+-    return {
+-      enabled:
+-        !disabled &&
+-        !!nextSession &&
+-        !isCancelled &&
+-        view === "navigation" &&
+-        (active || (peekVisible && (contentVisible || mobile))),
+-      dependencies: [deviceId, workspaceId, nextSession?.id],
+-      resource: deviceFilesResource(deviceId),
+-      read: async (io) => {
+-        if (!nextSession) {
+-          throw new Error("A navigation session is required");
+-        }
+-
+-        const result = await rpc(
+-          deviceId,
+-          "files.search",
+-          {
+-            workspaceId,
+-            mode: "content",
+-            query: nextSession.context.query,
+-            wholeWord: true,
+-            includeIgnored: false,
+-          },
+-          io.signal,
+-        );
+-
+-        await nextSession.tracker.readResultMappings(result, io, (ready) => {
+-          const received = ready && { ...ready, query: nextSession.context.query, wholeWord: true };
+-
+-          setNameSearch((previous) =>
+-            previous?.session === nextSession ? { ...previous, result: received } : previous,
+-          );
+-        });
+-
+-        return result;
+-      },
+-    };
+-  }
+-
+-  const navigationRead = useRead(
+-    navigationOptions({ session, cancelled: cancelled.has("navigation") }),
+-  );
+-
+-  const selectedRead = view === "manual" ? manualRead : navigationRead;
+-  let status: SearchStatus | undefined;
+-
+-  if (cancelled.has(view)) {
+-    status = { kind: "cancelled" };
+-  } else if (selectedRead.error) {
+-    status = { kind: "error", error: selectedRead.error };
+-  }
+-
+-  const activity: SearchActivity = { busy: selectedRead.busy, status };
+-
+-  useLayoutEffect(() => {
+-    memory.fileSearch = manual;
+-    memory.fileNavigation = nameSearch;
+-    memory.fileSearchView = view;
+-  }, [memory, manual, nameSearch, view]);
+-
+-  function endNavigation(): void {
+-    navigationRead.handle.stop();
+-    endFileNavigation(memory);
+-    setNameSearch(undefined);
+-    setView("manual");
+-    setPeekVisible(false);
+-
+-    setCancelled((previous) => {
+-      const next = new Set(previous);
+-
+-      next.delete("navigation");
+-
+-      return next;
+-    });
+-  }
+-
+-  const followHistory = useEffectEvent((event: PopStateEvent) => {
+-    if (!session) {
+-      return;
+-    }
+-
+-    const intent = navigationIntent(event);
+-
+-    if (intent === "view" || intent === "lookup") {
+-      return;
+-    }
+-
+-    const current = history.state?.fileNavigation;
+-
+-    if (
+-      intent === "open" ||
+-      !isWorkspaceRoute(currentRoute(), { deviceId, workspaceId }) ||
+-      current?.sessionId !== session.id
+-    ) {
+-      endNavigation();
+-
+-      return;
+-    }
+-
+-    const visible = current.kind === "preview";
+-
+-    setPeekVisible(visible);
+-    if (visible || current.kind === "document") {
+-      setView("navigation");
+-      const entry = entries.find((item) => item.key === current.entryKey);
+-
+-      if (entry) {
+-        selectEntry(entry, visible);
+-      }
+-    }
+-
+-    if (visible !== peekVisible) {
+-      onShowContent();
+-    }
+-  });
+-
+-  useEffect(() => {
+-    const listener = (event: PopStateEvent) => followHistory(event);
+-
+-    window.addEventListener("popstate", listener);
+-
+-    return () => window.removeEventListener("popstate", listener);
+-  }, []);
+-
+-  function showSearch() {
+-    setView("manual");
+-    setPeekVisible(false);
+-  }
+-
+-  function showCandidates(hidePreview = false) {
+-    setView("navigation");
+-    if (hidePreview) {
+-      setPeekVisible(false);
+-    }
+-  }
+-
+-  function selectEntry(entry: NavigationSearchEntry, preview: boolean) {
+-    setNameSearch(
+-      (previous) => previous && { ...previous, selection: { entry, requestId: newId() } },
+-    );
+-
+-    setPeekVisible(preview);
+-  }
+-
+-  function previewAt(index: number) {
+-    const entry = entries[index];
+-
+-    if (!session || !entry) {
+-      return;
+-    }
+-
+-    previewFileLocation(session.id, entry.key);
+-    selectEntry(entry, true);
+-    setView("navigation");
+-    onShowContent();
+-  }
+-
+-  function openDocumentAt(index: number) {
+-    const entry = entries[index];
+-
+-    if (!session || !entry) {
+-      return;
+-    }
+-
+-    selectEntry(entry, false);
+-
+-    onOpen({
+-      kind: "lookup",
+-      entry,
+-      lookup: { sessionId: session.id, entryKey: entry.key },
+-    });
+-  }
+-
+-  function returnToOrigin() {
+-    if (session && returnToFileOrigin(session.id)) {
+-      return true;
+-    }
+-
+-    setPeekVisible(false);
+-
+-    return false;
+-  }
+-
+-  function changeSearch(changes: Partial<FileSearchInput>): void {
+-    manualRead.handle.stop();
+-
+-    setManual((previous) => {
+-      const next = changeFileSearch(previous, changes);
+-
+-      manualState.current = next;
+-      memory.fileSearch = next;
+-
+-      return next;
+-    });
+-
+-    clearCancelled("manual");
+-  }
+-
+-  function cancel(owner: FileSearchView): void {
+-    const reader = owner === "manual" ? manualRead : navigationRead;
+-
+-    reader.handle.stop();
+-    if (owner === "manual") {
+-      const next = cancelFileSearch(manualState.current);
+-
+-      manualState.current = next;
+-      memory.fileSearch = next;
+-      setManual(next);
+-    }
+-
+-    setCancelled((previous) => new Set([...previous, owner]));
+-  }
+-
+-  function clearCancelled(owner: FileSearchView): void {
+-    setCancelled((previous) => {
+-      const next = new Set(previous);
+-
+-      next.delete(owner);
+-
+-      return next;
+-    });
+-  }
+-
+-  function submitSearch(): void {
+-    manualRead.handle.stop();
+-    const next = submitFileSearch(manualState.current);
+-
+-    manualState.current = next;
+-    memory.fileSearch = next;
+-    setManual(next);
+-    clearCancelled("manual");
+-  }
+-
+-  function retryNavigation(): void {
+-    if (!session) {
+-      return;
+-    }
+-
+-    clearCancelled("navigation");
+-    void navigationRead.refresh();
+-  }
+-
+-  function navigateName(request: CodeNavigationRequest): void {
+-    navigationRead.handle.stop();
+-    endFileNavigation(memory);
+-
+-    const nextSession: NavigationSession = {
+-      ...request,
+-      id: newId(),
+-      tracker: new NavigationTracker(store, { deviceId, workspaceId }, request),
+-    };
+-
+-    beginFileNavigation({ deviceId, workspaceId }, nextSession);
+-    memory.fileNavigation = { session: nextSession };
+-    setNameSearch(memory.fileNavigation);
+-    setView("navigation");
+-    setPeekVisible(false);
+-    clearCancelled("navigation");
+-    navigationRead.handle.update(navigationOptions({ session: nextSession, cancelled: false }));
++  function replace(next: FileSearchState, isCancelled: boolean): void {
++    read.handle.stop();
++    store(next);
++    setCancelled(isCancelled);
+   }
+ 
+   return {
+-    manual,
+-    nameSearch,
+-    session,
+-    view,
+-    peekVisible,
+-    activity,
+-    entries,
+-    showSearch,
+-    showCandidates,
+-    previewAt,
+-    openDocumentAt,
+-    returnToOrigin,
+-    changeSearch,
+-    cancel,
+-    submitSearch,
+-    retryNavigation,
+-    navigateName,
++    search,
++    busy: read.busy,
++    cancelled,
++    error: read.error,
++    change: (changes) => replace(changeFileSearch(state.current, changes), false),
++    cancel: () => replace(cancelFileSearch(state.current), true),
++    submit: () => replace(submitFileSearch(state.current), false),
+   };
+ }
+diff --git a/packages/web/src/git/change-actions.tsx b/packages/web/src/git/change-actions.tsx
+index d034ee9..a3161ca 100644
+--- a/packages/web/src/git/change-actions.tsx
++++ b/packages/web/src/git/change-actions.tsx
+@@ -1,5 +1,4 @@
+ import { ErrorNotice } from "../components/error-notice";
+-import { i18n } from "../i18n";
+ import { useTranslation } from "react-i18next";
+ import { useState, type ReactElement } from "react";
+ import { Check, FolderOpen, Minus, MoreHorizontal, Plus, Trash2, Undo2 } from "lucide-react";
+@@ -25,8 +24,6 @@ import {
+ import { rpc } from "../lib/api";
+ import type { ReadOptions, ReadResource } from "../lib/read-controller";
+ import { cn } from "../lib/utils";
+-import type { DraftStore } from "../files/drafts";
+-import { hasUnsavedDraft } from "./drafts";
+ import { defaultIndexPaths, type ChangeSide } from "./selection";
+ import type { GitTarget } from "./actions";
+ import { GitPathDetails } from "./feedback";
+@@ -204,17 +201,6 @@ export function RowActions({
+   );
+ }
+ 
+-export function confirmDiskVersion(
+-  store: DraftStore,
+-  target: GitTarget,
+-  repoPath: string,
+-  paths: string[],
+-) {
+-  const dirty = hasUnsavedDraft(store.snapshot(), target, repoPath, paths);
+-
+-  return !dirty || window.confirm(i18n.t(($) => $.git.stageDiskConfirm));
+-}
+-
+ export function discardReviewOptions({
+   enabled,
+   target,
+diff --git a/packages/web/src/git/change-section.tsx b/packages/web/src/git/change-section.tsx
+index 3d31b97..3874d68 100644
+--- a/packages/web/src/git/change-section.tsx
++++ b/packages/web/src/git/change-section.tsx
+@@ -1,6 +1,6 @@
+ import type { ReactElement } from "react";
+ import { useTranslation } from "react-i18next";
+-import { ChevronDown, Circle, Undo2 } from "lucide-react";
++import { ChevronDown, Undo2 } from "lucide-react";
+ import type { DiscardScope, GitEntry, GitStatus } from "@kiteline/shared/protocol";
+ import { IconButton } from "../components/icon-button";
+ import { discardable, indexActionIcon, RowActions, stageable } from "./change-actions";
+@@ -26,7 +26,6 @@ export function ChangeSection({
+   target,
+   disabled,
+   onSelect,
+-  hasUnsavedDraft,
+   onIndex,
+   onDiscard,
+   onFile,
+@@ -38,7 +37,6 @@ export function ChangeSection({
+   target?: DiffTarget;
+   disabled: boolean;
+   onSelect: (entry: GitEntry, side: ChangeSide) => void;
+-  hasUnsavedDraft: (path: string) => boolean;
+   onIndex: (paths: string[], method: "stage" | "unstage") => void;
+   onDiscard: (paths: string[], scope: DiscardScope) => void;
+   onFile: (path: string, focusContent?: boolean) => void;
+@@ -140,7 +138,6 @@ export function ChangeSection({
+         const code = side === "staged" ? entry.indexStatus : entry.worktreeStatus;
+         const stateLabel = entry.conflict ? t(($) => $.git.conflicts) : statusLabel(code);
+         const missing = entry.types.worktree === "absent";
+-        const unsaved = hasUnsavedDraft(entry.path);
+ 
+         const button = (
+           <button
+@@ -151,7 +148,6 @@ export function ChangeSection({
+               stateLabel,
+               description,
+               missing && t(($) => $.git.missingDiskFile),
+-              unsaved && t(($) => $.git.unsavedDraft),
+             ]
+               .filter(Boolean)
+               .join(" · ")}
+@@ -185,15 +181,6 @@ export function ChangeSection({
+             className="flex min-h-8 min-w-0 flex-1 items-center gap-2 text-left text-sm max-desk:min-h-11"
+           >
+             <GitFilePath path={entry.path} stacked title={description ? "" : entry.path} />
+-            {unsaved && (
+-              <span
+-                className="shrink-0"
+-                aria-label={t(($) => $.git.unsavedDraft)}
+-                title={t(($) => $.git.unsavedDraft)}
+-              >
+-                <Circle size={7} fill="currentColor" />
+-              </span>
+-            )}
+           </button>
+         );
+ 
+diff --git a/packages/web/src/git/diff-view.tsx b/packages/web/src/git/diff-view.tsx
+index 7ed6bc8..de6cb5a 100644
+--- a/packages/web/src/git/diff-view.tsx
++++ b/packages/web/src/git/diff-view.tsx
+@@ -99,7 +99,6 @@ export function DiffView({
+   onOtherSide,
+   onChanges,
+   onOpenLine,
+-  openLineLabel,
+   initialScroll,
+   onScrollPosition,
+   initialLineSelection,
+@@ -125,7 +124,6 @@ export function DiffView({
+   onOtherSide?: () => void;
+   onChanges?: () => void;
+   onOpenLine?: (line: number, focusContent?: boolean) => void;
+-  openLineLabel?: string;
+   initialScroll?: { top: number; left: number };
+   onScrollPosition: (position: { top: number; left: number }) => void;
+   initialLineSelection?: DiffLineSelection;
+@@ -311,7 +309,6 @@ export function DiffView({
+               value={value}
+               viewType={viewType}
+               onOpenLine={onOpenLine ? chooseLine : undefined}
+-              openLineLabel={openLineLabel}
+               selectedLine={selectedLine}
+               onReady={restoreScroll}
+               comments={comments}
+@@ -329,7 +326,6 @@ export function Patch({
+   value,
+   viewType,
+   onOpenLine,
+-  openLineLabel,
+   selectedLine,
+   onReady,
+   comments,
+@@ -337,7 +333,6 @@ export function Patch({
+   value: GitDiff;
+   viewType: ViewType;
+   onOpenLine?: (line: number, focusContent?: boolean) => void;
+-  openLineLabel?: string;
+   selectedLine?: number;
+   onReady: (patch: string) => void;
+   comments: DiffCommentControls;
+@@ -543,7 +538,6 @@ export function Patch({
+             onOpenLine={
+               summary.newMode === "100644" || summary.newMode === "100755" ? onOpenLine : undefined
+             }
+-            openLineLabel={openLineLabel}
+             selectedLine={selectedLine}
+             comments={comments}
+             commentRows={rows}
+@@ -563,7 +557,6 @@ function DiffBlock({
+   patch,
+   inline,
+   onOpenLine,
+-  openLineLabel,
+   selectedLine,
+   comments,
+   referencePaths,
+@@ -575,7 +568,6 @@ function DiffBlock({
+   patch: string;
+   inline?: InlineHunk[];
+   onOpenLine?: (line: number, focusContent?: boolean) => void;
+-  openLineLabel?: string;
+   selectedLine?: number;
+   comments: DiffCommentControls;
+   referencePaths: Pick<FileData, "oldPath" | "newPath">;
+@@ -828,9 +820,7 @@ function DiffBlock({
+ 
+           const line = change.type === "normal" ? change.newLineNumber : change.lineNumber;
+ 
+-          const label = openLineLabel
+-            ? `${t(($) => $.git.worktreeLine, { line })}: ${openLineLabel}`
+-            : t(($) => $.git.openWorktreeLine, { line });
++          const label = t(($) => $.git.openWorktreeLine, { line });
+ 
+           return (
+             <button
+diff --git a/packages/web/src/git/drafts.ts b/packages/web/src/git/drafts.ts
+deleted file mode 100644
+index ff98229..0000000
+diff --git a/packages/web/src/git/git.tsx b/packages/web/src/git/git.tsx
+index 3a6756d..249c99a 100644
+--- a/packages/web/src/git/git.tsx
++++ b/packages/web/src/git/git.tsx
+@@ -29,10 +29,7 @@ import { Menu, MenuContent, MenuItem, MenuTrigger } from "../components/ui/menu"
+ import { useMobile } from "../lib/use-mobile";
+ import { apiError } from "../lib/api";
+ import { useCopyFeedback } from "../lib/use-copy-feedback";
+-import { useDrafts, type DraftStore } from "../files/drafts";
+-import { hasUnsavedDraft } from "./drafts";
+-import { fileNavigationView, showFile } from "../files/navigation";
+-import type { WorkspaceRecord } from "../workspace/memory";
++import { showFile } from "../files/navigation";
+ import { type DiffTarget } from "./diff-view";
+ import { selectionOf, type ChangeSide } from "./selection";
+ import { useGitStatus } from "./use-status";
+@@ -72,12 +69,10 @@ export interface GitBrowseState {
+ }
+ 
+ export function GitTool({
+-  memory,
+   device,
+   workspace,
+   selected,
+   visible,
+-  store,
+   actions,
+   onDiff,
+   onOpenContent,
+@@ -88,12 +83,10 @@ export function GitTool({
+   repositories,
+   programStatuses,
+ }: {
+-  memory: WorkspaceRecord;
+   device: Device;
+   workspace: Workspace;
+   selected: boolean;
+   visible: boolean;
+-  store: DraftStore;
+   actions: GitActions;
+   onDiff(repo: Repo, target: DiffTarget, focusContent?: boolean): void;
+   onTerminal(): void;
+@@ -146,7 +139,7 @@ export function GitTool({
+     updateWorkspaceQuery(
+       { deviceId: device.id, workspaceId: workspace.id },
+       { repo: id },
+-      fileNavigationView(memory),
++      { intent: "view" },
+     );
+   }
+ 
+@@ -178,10 +171,9 @@ export function GitTool({
+         folder: parentPath(full),
+         reveal: full,
+         file: undefined,
+-        draft: undefined,
+         search: undefined,
+       },
+-      fileNavigationView(memory),
++      { intent: "view" },
+     );
+   }
+ 
+@@ -297,7 +289,6 @@ export function GitTool({
+             ready: enabled && repo.discovered,
+             discovery: repositories.read,
+             actions,
+-            store,
+             picker,
+             onDiff,
+             onTerminal,
+@@ -341,7 +332,6 @@ function RepoView({
+   onFile,
+   onLocate,
+   actions,
+-  store,
+   picker,
+   target,
+   onDiff,
+@@ -360,7 +350,6 @@ function RepoView({
+   onFile: (path: string, focusContent?: boolean) => void;
+   onLocate: (path: string) => void;
+   actions: GitActions;
+-  store: DraftStore;
+   picker: ReactNode;
+   target?: DiffTarget;
+   onDiff(repo: Repo, target: DiffTarget, focusContent?: boolean): void;
+@@ -414,14 +403,11 @@ function RepoView({
+   const [discarding, setDiscarding] = useState<{ paths: string[]; scope: DiscardScope }>();
+   const [branchStart, setBranchStart] = useState<string>();
+   const [terminalOpen, setTerminalOpen] = useState(false);
+-  const drafts = useDrafts(store);
+   const disabled = !ready || !!activity.request;
+ 
+   const changeActions = createChangeActions({
+     actions,
+     target: actionTarget,
+-    store,
+-    repoPath: repo.path,
+     selected,
+     consume: state.consume,
+   });
+@@ -631,9 +617,6 @@ function RepoView({
+                         selected={selected}
+                         target={target}
+                         disabled={disabled}
+-                        hasUnsavedDraft={(path) =>
+-                          hasUnsavedDraft(drafts, actionTarget, repo.path, [path])
+-                        }
+                         onSelect={select}
+                         onIndex={changeActions.index}
+                         onDiscard={(paths, scope) => setDiscarding({ paths, scope })}
+diff --git a/packages/web/src/git/selection-actions.ts b/packages/web/src/git/selection-actions.ts
+index 2c75896..c8099cd 100644
+--- a/packages/web/src/git/selection-actions.ts
++++ b/packages/web/src/git/selection-actions.ts
+@@ -1,21 +1,15 @@
+ import type { DiscardScope, GitReview } from "@kiteline/shared/protocol";
+-import type { DraftStore } from "../files/drafts";
+ import type { GitActions, GitCompletion, GitTarget } from "./actions";
+-import { confirmDiskVersion } from "./change-actions";
+ import type { ChangeSelection, ChangeSide } from "./selection";
+ 
+ export function createChangeActions({
+   actions,
+   target,
+-  store,
+-  repoPath,
+   selected,
+   consume,
+ }: {
+   actions: GitActions;
+   target: GitTarget;
+-  store: DraftStore;
+-  repoPath: string;
+   selected: ChangeSelection[];
+   consume: (completed: ChangeSelection[]) => void;
+ }) {
+@@ -36,10 +30,6 @@ export function createChangeActions({
+ 
+   return {
+     async index(paths: string[], kind: "stage" | "unstage") {
+-      if (kind === "stage" && !confirmDiskVersion(store, target, repoPath, paths)) {
+-        return;
+-      }
+-
+       const requestPaths = [...new Set(paths)];
+       const sides: ChangeSide[] = kind === "stage" ? ["worktree", "conflict"] : ["staged"];
+       const captured = capture(requestPaths, sides);
+diff --git a/packages/web/src/i18n/en.ts b/packages/web/src/i18n/en.ts
+index adfc27d..a150bcb 100644
+--- a/packages/web/src/i18n/en.ts
++++ b/packages/web/src/i18n/en.ts
+@@ -262,11 +262,8 @@ export const en = {
+     uploadStatus_one: "{{count, number}} upload",
+     uploadStatus_other: "{{count, number}} uploads",
+     logout: "Sign out",
+-    discardLogout: "Discard unsaved changes and sign out?",
+     pageMissing: "Page not found",
+     backDevices: "Back to devices",
+-    missingDeviceDraft: "The original device is unavailable. This content remains in this page.",
+-    missingWorkspaceDraft: "Workspace unavailable. This content is only available in this page.",
+     deviceMissing: "Device not found",
+     connectingDevice: "Connecting to device",
+     workspaceMissing: "Workspace not found",
+@@ -569,12 +566,6 @@ export const en = {
+   },
+   files: {
+     searchTitle: "File search",
+-    peekTitle: "Preview · {{query}}",
+-    peekReturn: "Return to {{path}}:{{line}}",
+-    peekCandidates: "Show results",
+-    peekPrevious: "Previous candidate",
+-    peekNext: "Next candidate",
+-    peekOpen: "Open file",
+     peekLocationMissing: "Position is out of date; find it in the file",
+     backFiles: "Back to files",
+     searchType: "Search type",
+@@ -586,12 +577,6 @@ export const en = {
+     noMatches: "No matches",
+     snippetTruncated: "Snippet truncated",
+     editor: "Text editor",
+-    loadingCapacity: "Loading editing limits",
+-    fileCapacity: "Content exceeds the per-file editing limit",
+-    duplicateDraft: "Another draft of this file is open; both were kept",
+-    checkingMoved: "Checking the disk version",
+-    deletedDraft: "Deleted from disk",
+-    missingDraft: "Original path no longer exists",
+     targetExists: "Target already exists",
+     replaceLink: "Replacing removes the symbolic link; its original target is unchanged.",
+     keepBothPath: "Path for the new copy",
+@@ -604,36 +589,19 @@ export const en = {
+     zoomIn: "Zoom in",
+     reloadImage: "Reload image",
+     downloadFile: "Download file",
+-    newFile: "New file",
+-    untitled: "Untitled {{number}}",
+     newDirectory: "New directory",
+     closed: "File closed",
+     openFiles: "Open files",
+-    unsaved: "Unsaved",
+-    findReplace: "Find / replace",
+-    findName: "Find “{{query}}” by name",
+     wholeWord: "Whole word",
+-    nameNavigation: "Name navigation",
+-    possibleDefinitions: "Possible definitions",
+-    otherOccurrences: "Other occurrences",
+-    navigationResults: "Name navigation results",
+-    navigationPartialMatches: "Showing {{count}} positions · incomplete results",
+-    navigationStart: "Start",
+-    navigationOriginMissing: "Original position is out of date",
+-    noNameToFind: "No name at the cursor",
+     fontSize: "File font size: {{size}} px",
+     fontLarger: "Increase font size",
+     fontSmaller: "Decrease font size",
+     fontDefault: "Restore default font size",
+     copyText: "Copy text",
+     copyCodeLineReference: "Copy line reference",
+-    checkDisk: "Check disk content",
+-    saveAs: "Save as",
+-    saveFile: "Save file",
+     enterFocus: "Focus file",
+     previewMarkdown: "Preview Markdown",
+     previewHtml: "Preview HTML",
+-    editSource: "Edit source",
+     markdownPreview: "Markdown preview",
+     mermaidSource: "Mermaid source",
+     footnotes: "Footnotes",
+@@ -641,20 +609,18 @@ export const en = {
+     invalidMarkdownLink: "Invalid link: {{href}}",
+     invalidMarkdownImage: "Invalid image path: {{href}}",
+     unsupportedPreviewImage: "This file is not a supported preview image.",
+-    shrinkToSave: "Exceeds the editing limit; cannot save",
+-    diskChanged: "Disk content changed",
+     noText: "No text open",
+-    saving: "Saving",
+     checking: "Checking",
+     diskText: "Current disk text",
+-    saveConflict: "The file changed on disk.",
+-    viewDisk: "View disk content",
++    editSource: "Edit",
++    saveFile: "Save file",
++    discardChanges: "Discard changes",
++    discardEdit: "Discard the unsaved changes?",
++    unsaved: "Unsaved",
++    overwriteVersion: "Overwrite the disk version",
++    viewSource: "View source",
++    editInTerminal: "Edit in terminal",
+     findInReading: "Find",
+-    discardLoad: "Discard unsaved changes and load the disk version?",
+-    loadDisk: "Load disk version",
+-    overwriteVersion: "Overwrite this version",
+-    savePath: "File path",
+-    saveCopy: "Save copy",
+     nameEncoding: "Unsupported name encoding",
+     unsupportedReparsePoint: "Unsupported type",
+     specialFile: "Special file",
+@@ -669,9 +635,6 @@ export const en = {
+     resolveConflict: "Resolve name conflict",
+     replaceConfirmed: "Will overwrite the existing item",
+     retryIncomplete: "Retry incomplete items",
+-    saveChanges: "Save changes?",
+-    discardChanges: "Discard changes",
+-    saveClose: "Save and close",
+     awaitingUpload: "Waiting for device to finish",
+     uploaded: "Uploaded",
+     cancelUpload: "Cancel upload",
+@@ -695,7 +658,6 @@ export const en = {
+       "{{reason}} Result unconfirmed. The file may already be in your workspace’s {{directory}} folder. {{retry}} Check that folder first. To include the file in your draft, add it again. This will reupload it.",
+     attachmentRetrySkips: "Retry skips this file.",
+     attachmentNoAutomaticRetry: "This file won’t be resent automatically or on retry.",
+-    textComparisonUnavailable: "Text comparison is unavailable. Try again.",
+     attachUnconfirmed_one: "{{count, number}} unconfirmed",
+     attachUnconfirmed_other: "{{count, number}} unconfirmed",
+     attachResultsAdding: "{{result}}, {{count, number}} adding",
+@@ -742,7 +704,6 @@ export const en = {
+     linkTarget: "Link target: {{path}}",
+     selectNamed: "Select {{name}}",
+     actionsNamed: "File actions for {{name}}",
+-    mixedEol: "Mixed line endings; saves use {{format}}",
+     nameRequired: "Enter a valid file or directory name",
+     copyCount_one: "Copy {{count, number}} item",
+     copyCount_other: "Copy {{count, number}} items",
+@@ -794,12 +755,7 @@ export const en = {
+     missingDiskFile: "The file is absent from disk.",
+     fileMode: "File mode",
+     workspaceRoot: "Workspace root",
+-    unsavedDraft: "Unsaved draft",
+-    draftComparisonWorktree: "Excludes unsaved changes",
+-    worktreeLine: "Worktree line {{line}}",
+     openWorktreeLine: "Open worktree file at line {{line}}",
+-    openDraftFromDiff: "Open unsaved draft without line positioning",
+-    draftComparisonStaged: "Excludes unsaved changes",
+     historyStale: "History refresh failed",
+     commitFilesStale: "The selected commit could not be read",
+     createBranch: "Create branch",
+@@ -860,7 +816,6 @@ export const en = {
+     openFiles: "Open in Files",
+     unstageNewPath: "Unstage the new path only",
+     discardAll: "Discard all changes",
+-    stageDiskConfirm: "Selected files have unsaved changes. Stage the disk versions on the device?",
+     changedPaths: "Changed paths",
+     moreBlockedPaths: "Additional blocking paths are not shown",
+     invalidPath: "Non-UTF-8 path: {{path}}",
+@@ -949,7 +904,6 @@ export const en = {
+     parentNumber: "Parent {{number, number}}",
+   },
+   editor: {
+-    Find: "Find",
+     Replace: "Replace",
+     next: "next",
+     previous: "previous",
+diff --git a/packages/web/src/i18n/zh-CN.ts b/packages/web/src/i18n/zh-CN.ts
+index 187ccd9..fb10cab 100644
+--- a/packages/web/src/i18n/zh-CN.ts
++++ b/packages/web/src/i18n/zh-CN.ts
+@@ -261,11 +261,8 @@ export const zhCN = {
+     uploadStatus_one: "上传状态 {{count, number}}",
+     uploadStatus_other: "上传状态 {{count, number}}",
+     logout: "退出登录",
+-    discardLogout: "放弃未保存修改并退出登录？",
+     pageMissing: "页面不存在",
+     backDevices: "返回设备",
+-    missingDeviceDraft: "原设备不可用；内容保留在当前页面",
+-    missingWorkspaceDraft: "原工作区不可用；内容保留在当前页面",
+     deviceMissing: "找不到设备",
+     connectingDevice: "正在连接设备",
+     workspaceMissing: "找不到工作区",
+@@ -564,12 +561,6 @@ export const zhCN = {
+   },
+   files: {
+     searchTitle: "文件搜索",
+-    peekTitle: "预览 · {{query}}",
+-    peekReturn: "返回 {{path}}:{{line}}",
+-    peekCandidates: "查看结果",
+-    peekPrevious: "上一个候选",
+-    peekNext: "下一个候选",
+-    peekOpen: "打开文件",
+     peekLocationMissing: "位置已失效，请在文件中查找",
+     backFiles: "返回文件",
+     searchType: "搜索类型",
+@@ -581,12 +572,6 @@ export const zhCN = {
+     noMatches: "没有匹配",
+     snippetTruncated: "片段已截断",
+     editor: "文本编辑器",
+-    loadingCapacity: "正在获取编辑容量",
+-    fileCapacity: "内容超过单文件编辑容量",
+-    duplicateDraft: "另有一份草稿已打开，两份均已保留",
+-    checkingMoved: "正在核对磁盘版本",
+-    deletedDraft: "磁盘文件已删除",
+-    missingDraft: "原路径已不存在",
+     targetExists: "目标已存在",
+     replaceLink: "替换会移除符号链接，原目标文件不变。",
+     keepBothPath: "保留两份的路径",
+@@ -599,36 +584,19 @@ export const zhCN = {
+     zoomIn: "放大图片",
+     reloadImage: "重新读取图片",
+     downloadFile: "下载文件",
+-    newFile: "新建文件",
+-    untitled: "未命名 {{number}}",
+     newDirectory: "新建目录",
+     closed: "文件已关闭",
+     openFiles: "打开的文件",
+-    unsaved: "未保存",
+-    findReplace: "查找 / 替换",
+-    findName: "按名称查找 ‘{{query}}’",
+     wholeWord: "全词",
+-    nameNavigation: "名称导航",
+-    possibleDefinitions: "可能的定义",
+-    otherOccurrences: "其他出现位置",
+-    navigationResults: "名称导航结果",
+-    navigationPartialMatches: "已显示 {{count}} 个位置 · 结果不完整",
+-    navigationStart: "起点",
+-    navigationOriginMissing: "原位置已失效",
+-    noNameToFind: "光标处没有名称",
+     fontSize: "文件字号：{{size}} px",
+     fontLarger: "增大字号",
+     fontSmaller: "减小字号",
+     fontDefault: "恢复默认字号",
+     copyText: "复制文本",
+     copyCodeLineReference: "复制行引用",
+-    checkDisk: "核对磁盘内容",
+-    saveAs: "另存为",
+-    saveFile: "保存文件",
+     enterFocus: "专注文件",
+     previewMarkdown: "预览 Markdown",
+     previewHtml: "预览 HTML",
+-    editSource: "编辑源码",
+     markdownPreview: "Markdown 预览",
+     mermaidSource: "Mermaid 源码",
+     footnotes: "脚注",
+@@ -636,20 +604,18 @@ export const zhCN = {
+     invalidMarkdownLink: "链接无效：{{href}}",
+     invalidMarkdownImage: "图片路径无效：{{href}}",
+     unsupportedPreviewImage: "此文件不是支持预览的图片。",
+-    shrinkToSave: "超过编辑容量，无法保存",
+-    diskChanged: "磁盘内容已变化",
+     noText: "未打开文本",
+-    saving: "正在保存",
+     checking: "正在核对",
+     diskText: "当前磁盘文本",
+-    saveConflict: "磁盘上的文件已变化。",
+-    viewDisk: "查看磁盘内容",
++    editSource: "编辑",
++    saveFile: "保存文件",
++    discardChanges: "放弃修改",
++    discardEdit: "放弃未保存的修改？",
++    unsaved: "未保存",
++    overwriteVersion: "覆盖磁盘版本",
++    viewSource: "查看源码",
++    editInTerminal: "在终端里编辑",
+     findInReading: "查找",
+-    discardLoad: "放弃未保存修改，加载磁盘版本？",
+-    loadDisk: "加载磁盘版",
+-    overwriteVersion: "覆盖此版本",
+-    savePath: "文件路径",
+-    saveCopy: "另存",
+     nameEncoding: "名称编码不支持",
+     unsupportedReparsePoint: "类型不支持",
+     specialFile: "特殊文件",
+@@ -664,9 +630,6 @@ export const zhCN = {
+     resolveConflict: "同名处理",
+     replaceConfirmed: "将覆盖同名项",
+     retryIncomplete: "重试未完成项",
+-    saveChanges: "保存修改？",
+-    discardChanges: "放弃修改",
+-    saveClose: "保存并关闭",
+     awaitingUpload: "等待设备完成",
+     uploaded: "已上传",
+     cancelUpload: "取消上传",
+@@ -690,7 +653,6 @@ export const zhCN = {
+       "{{reason}}结果未确认，文件可能已保存在工作区的 {{directory}} 目录中。{{retry}}如需加入草稿，请先核对该目录，再重新添加文件（会再次上传）。",
+     attachmentRetrySkips: "“重试”会跳过此文件。",
+     attachmentNoAutomaticRetry: "此文件不会自动重传，重试时也会跳过。",
+-    textComparisonUnavailable: "无法比较文本，请重试。",
+     attachUnconfirmed_one: "{{count, number}}\u00a0个结果未确认",
+     attachUnconfirmed_other: "{{count, number}}\u00a0个结果未确认",
+     attachResultsAdding: "{{result}}，{{count, number}}\u00a0个添加中",
+@@ -737,7 +699,6 @@ export const zhCN = {
+     linkTarget: "链接目标：{{path}}",
+     selectNamed: "选择 {{name}}",
+     actionsNamed: "{{name}} 文件操作",
+-    mixedEol: "混合换行；保存采用 {{format}}",
+     nameRequired: "请输入有效的单个文件或目录名称",
+     copyCount_one: "复制 · {{count, number}}",
+     copyCount_other: "复制 · {{count, number}}",
+@@ -789,12 +750,7 @@ export const zhCN = {
+     missingDiskFile: "磁盘上没有此文件。",
+     fileMode: "文件模式",
+     workspaceRoot: "工作区根目录",
+-    unsavedDraft: "未保存草稿",
+-    draftComparisonWorktree: "不含未保存的修改",
+-    worktreeLine: "工作区第 {{line}} 行",
+     openWorktreeLine: "打开工作区文件第 {{line}} 行",
+-    openDraftFromDiff: "打开未保存草稿，不按行定位",
+-    draftComparisonStaged: "不含未保存的修改",
+     historyStale: "历史刷新失败",
+     commitFilesStale: "无法读取所选提交",
+     createBranch: "创建分支",
+@@ -855,7 +811,6 @@ export const zhCN = {
+     openFiles: "在文件中打开",
+     unstageNewPath: "只取消暂存新路径",
+     discardAll: "丢弃全部更改",
+-    stageDiskConfirm: "所选文件有未保存修改。暂存设备上的磁盘版本？",
+     changedPaths: "已变更路径",
+     moreBlockedPaths: "更多阻挡项未显示",
+     invalidPath: "非 UTF-8 路径：{{path}}",
+@@ -944,7 +899,6 @@ export const zhCN = {
+     parentNumber: "父提交 {{number, number}}",
+   },
+   editor: {
+-    Find: "查找",
+     Replace: "替换",
+     next: "下一个",
+     previous: "上一个",
+diff --git a/packages/web/src/lib/navigation.ts b/packages/web/src/lib/navigation.ts
+index f5f2d24..0e9e701 100644
+--- a/packages/web/src/lib/navigation.ts
++++ b/packages/web/src/lib/navigation.ts
+@@ -98,7 +98,6 @@ export function parseRoute(url: URL) {
+     repo: params.get("repo") ?? undefined,
+     file: params.get("file") ?? undefined,
+     line: Number.isSafeInteger(line) && line > 0 ? line : undefined,
+-    draft: params.get("draft") ?? undefined,
+     folder: params.get("folder") ?? undefined,
+     reveal: params.get("reveal") ?? undefined,
+     search: params.get("search") === "1" ? true : undefined,
+diff --git a/packages/web/src/terminal/terminal-area.tsx b/packages/web/src/terminal/terminal-area.tsx
+index 9df7dc0..d52b381 100644
+--- a/packages/web/src/terminal/terminal-area.tsx
++++ b/packages/web/src/terminal/terminal-area.tsx
+@@ -65,7 +65,6 @@ import { ApplicationTitle } from "./application-title";
+ import type { useTerminalFocus } from "./use-terminal-focus";
+ import type { ReceivedReport } from "./reports";
+ import type { CliAttachTarget } from "../cli/cli-dialog";
+-import { fileNavigationView } from "../files/navigation";
+ import type { WorkspaceRecord } from "../workspace/memory";
+ import type { TerminalViewRequest, useTerminalView } from "./use-terminal-view";
+ import type { DeviceSessions } from "../devices/workspace-status";
+@@ -283,7 +282,7 @@ export function TerminalArea({
+       lastRouteSession.current = id ?? null;
+       const target = { deviceId: device.id, workspaceId: workspace.id };
+ 
+-      updateWorkspaceQuery(target, { session: id }, { ...fileNavigationView(memory), ...options });
++      updateWorkspaceQuery(target, { session: id }, { intent: "view", ...options });
+     },
+     [device.id, workspace.id, memory],
+   );
+diff --git a/packages/web/src/workbench.tsx b/packages/web/src/workbench.tsx
+index 9edc11e..b0f7b0c 100644
+--- a/packages/web/src/workbench.tsx
++++ b/packages/web/src/workbench.tsx
+@@ -29,7 +29,6 @@ import {
+   CircleAlert,
+   PanelLeftClose,
+   PanelLeftOpen,
+-  Files as FilesIcon,
+   CalendarClock,
+   ArrowLeft,
+   ChevronRight,
+@@ -87,9 +86,6 @@ import {
+   workspaceStatuses,
+ } from "./devices/workspace-status";
+ import { GitActions } from "./git/actions";
+-import { DraftStore, isDirty } from "./files/drafts";
+-import { DraftView } from "./files/draft-view";
+-import { OpenFiles } from "./files/open-files";
+ import { Uploads, uploadSummary } from "./files/uploads";
+ import { uploadTargetLabel } from "./files/format";
+ import { UploadDialog } from "./files/upload-dialog";
+@@ -136,57 +132,43 @@ export function Workbench({
+ 
+   // These owners survive reauthentication; successful sign-out clears their contents.
+   const [memories] = useState(() => new WorkspaceMemories());
+-  const [drafts] = useState(() => new DraftStore());
+   const [composeDrafts] = useState(() => new ComposeDrafts());
+   const [gitActions] = useState(() => new GitActions());
+   const [error, setError] = useState<WorkbenchError>();
+ 
+-  useEffect(
+-    function watchDownloadFailuresAndPageExit() {
+-      const unload = (event: BeforeUnloadEvent) => {
+-        if (drafts.snapshot().some(isDirty)) {
+-          event.preventDefault();
+-          event.returnValue = "";
+-        }
+-      };
+-
+-      const failed = (event: WindowEventMap["kiteline:event"]) => {
+-        const message = event.detail;
+-
+-        if (
+-          message.type === "channel.failed" &&
+-          message.purpose === "download" &&
+-          message.error.code !== "cancelled"
+-        ) {
+-          setError((current) => {
+-            const failures =
+-              current && "downloadFailures" in current ? current.downloadFailures : [];
+-
+-            return {
+-              downloadFailures: [
+-                ...failures.filter(
+-                  (failure) =>
+-                    failure.deviceId !== message.deviceId ||
+-                    failure.workspaceId !== message.workspaceId ||
+-                    failure.path !== message.path,
+-                ),
+-                message,
+-              ],
+-            };
+-          });
+-        }
+-      };
++  useEffect(function watchDownloadFailuresAndPageExit() {
++    const failed = (event: WindowEventMap["kiteline:event"]) => {
++      const message = event.detail;
+ 
+-      window.addEventListener("beforeunload", unload);
+-      window.addEventListener("kiteline:event", failed);
++      if (
++        message.type === "channel.failed" &&
++        message.purpose === "download" &&
++        message.error.code !== "cancelled"
++      ) {
++        setError((current) => {
++          const failures = current && "downloadFailures" in current ? current.downloadFailures : [];
++
++          return {
++            downloadFailures: [
++              ...failures.filter(
++                (failure) =>
++                  failure.deviceId !== message.deviceId ||
++                  failure.workspaceId !== message.workspaceId ||
++                  failure.path !== message.path,
++              ),
++              message,
++            ],
++          };
++        });
++      }
++    };
+ 
+-      return () => {
+-        window.removeEventListener("beforeunload", unload);
+-        window.removeEventListener("kiteline:event", failed);
+-      };
+-    },
+-    [drafts],
+-  );
++    window.addEventListener("kiteline:event", failed);
++
++    return () => {
++      window.removeEventListener("kiteline:event", failed);
++    };
++  }, []);
+ 
+   useEffect(trackViewport, []);
+   useEffect(preventFileNavigation, []);
+@@ -194,20 +176,12 @@ export function Workbench({
+   const [sidebarOpen, setSidebarOpen] = useState(true);
+   const [sidebarWidth, setSidebarWidth] = useState<number>();
+ 
+-  const expireSession = useCallback(() => {
+-    setSession(undefined);
+-    drafts.setClosing();
+-  }, [setSession, drafts]);
++  const expireSession = useCallback(() => setSession(undefined), [setSession]);
+ 
+   async function signOut(): Promise<void> {
+-    if (drafts.snapshot().some(isDirty) && !window.confirm(t(($) => $.shell.discardLogout))) {
+-      return;
+-    }
+-
+     try {
+       await signOutBrowser(() => {
+         memories.clear();
+-        drafts.clear();
+         gitActions.clear();
+         composeDrafts.clear();
+         setSession(undefined);
+@@ -284,7 +258,7 @@ export function Workbench({
+   const terminalFocus = useTerminalFocus(
+     session &&
+       route.valid &&
+-      (!mobile || route.tool === "terminal" || (route.tool === "files" && route.query.draft)) &&
++      (!mobile || route.tool === "terminal" || (route.tool === "files" && route.query.file)) &&
+       device &&
+       workspace
+       ? `${workspaceKey({ deviceId: device.id, workspaceId: workspace.id })}:${route.tool}`
+@@ -294,12 +268,6 @@ export function Workbench({
+       : undefined,
+   );
+ 
+-  useLayoutEffect(() => {
+-    if (authenticated) {
+-      drafts.observeDevices(devices);
+-    }
+-  }, [drafts, devices, authenticated]);
+-
+   return session ? (
+     <SignedInWorkbench
+       route={route}
+@@ -311,7 +279,6 @@ export function Workbench({
+       contextTitle={contextTitle}
+       title={title}
+       recents={recents}
+-      drafts={drafts}
+       composeDrafts={composeDrafts}
+       gitActions={gitActions}
+       memories={memories}
+@@ -383,7 +350,6 @@ interface SignedInWorkbenchProps {
+   contextTitle: string;
+   title: string;
+   recents: RecentWorkspace[];
+-  drafts: DraftStore;
+   composeDrafts: ComposeDrafts;
+   gitActions: GitActions;
+   memories: WorkspaceMemories;
+@@ -408,7 +374,6 @@ function SignedInWorkbench({
+   contextTitle,
+   title,
+   recents,
+-  drafts,
+   composeDrafts,
+   gitActions,
+   memories,
+@@ -433,7 +398,6 @@ function SignedInWorkbench({
+   const [binding, setBinding] = useState(false);
+   const bindingReturnFocus = useRef<boolean | HTMLElement | null>(true);
+   const [cliDialog, setCliDialog] = useState<{ target?: CliAttachTarget }>();
+-  const [openFiles, setOpenFiles] = useState(false);
+   const [mobileNavigation, setMobileNavigation] = useState(false);
+   const [directoryDevice, setDirectoryDevice] = useState<{ device: Device; origin: string }>();
+   const [action, setAction] = useState<DeviceAction>();
+@@ -612,18 +576,6 @@ function SignedInWorkbench({
+ 
+   const navigationVisible = !terminalFocus.active && (mobile ? mobileNavigation : sidebarOpen);
+ 
+-  const orphan =
+-    route.tool === "files" && route.deviceId && route.workspaceId && (!device || !workspace)
+-      ? drafts.find(
+-          {
+-            deviceId: route.deviceId,
+-            workspaceId: route.workspaceId,
+-            path: route.query.file ?? "",
+-          },
+-          route.query.draft,
+-        )
+-      : undefined;
+-
+   function choose(
+     path: string,
+     {
+@@ -697,7 +649,6 @@ function SignedInWorkbench({
+     statuses,
+     onOpenTerminal: openTerminal,
+     devices,
+-    drafts,
+     actions: deviceActions,
+     deviceId: device?.id,
+     workspaceId: workspace?.id,
+@@ -771,22 +722,6 @@ function SignedInWorkbench({
+       );
+     }
+ 
+-    if (orphan) {
+-      return (
+-        <ViewBoundary key={orphan.id} active>
+-          <DraftView
+-            store={drafts}
+-            draft={orphan}
+-            unavailable={
+-              !device
+-                ? t(($) => $.shell.missingDeviceDraft)
+-                : t(($) => $.shell.missingWorkspaceDraft)
+-            }
+-          />
+-        </ViewBoundary>
+-      );
+-    }
+-
+     if (!device) {
+       return (
+         <div className="space-y-3 p-6">
+@@ -835,7 +770,6 @@ function SignedInWorkbench({
+             deviceSessions={deviceSessions[device.id]}
+             sessionListErrors={sessionListErrors}
+             onCliAttach={(target) => setCliDialog({ target })}
+-            store={drafts}
+             actions={gitActions}
+             controlsHost={workspaceControls}
+             toolsHost={workspaceTools}
+@@ -1016,15 +950,6 @@ function SignedInWorkbench({
+                   <Terminal />
+                   {t(($) => $.cliSetup.title)}
+                 </MenuItem>
+-                <MenuItem
+-                  onClick={() => {
+-                    setMobileNavigation(false);
+-                    setOpenFiles(true);
+-                  }}
+-                >
+-                  <FilesIcon />
+-                  {t(($) => $.files.openFiles)}
+-                </MenuItem>
+                 <div className="my-1 border-t border-border" />
+                 <MenuCheckboxItem
+                   checked={notificationPreference.enabled}
+@@ -1243,7 +1168,6 @@ function SignedInWorkbench({
+         </main>
+         <div ref={setWorkspaceTools} className="contents" />
+       </div>
+-      <OpenFiles store={drafts} open={openFiles} onOpenChange={setOpenFiles} />
+       {cliDialog && (
+         <CliDialog
+           devices={devices}
+@@ -1286,7 +1210,6 @@ function SignedInWorkbench({
+       {fileOperation && (
+         <FileOperationDialog
+           {...fileOperation}
+-          store={drafts}
+           onClose={() => setFileOperation(undefined)}
+           onResult={(items) => {
+             const { deviceId, workspaceId, action } = fileOperation;
+diff --git a/packages/web/src/workspace/diff-page.tsx b/packages/web/src/workspace/diff-page.tsx
+index 268aceb..31b5d0d 100644
+--- a/packages/web/src/workspace/diff-page.tsx
++++ b/packages/web/src/workspace/diff-page.tsx
+@@ -14,8 +14,6 @@ import { IconButton } from "../components/icon-button";
+ import { useMobile } from "../lib/use-mobile";
+ import { showFile } from "../files/navigation";
+ import { childPath } from "../files/paths";
+-import { useDrafts, type DraftStore } from "../files/drafts";
+-import { hasUnsavedDraft } from "../git/drafts";
+ import type { GitActions } from "../git/actions";
+ import type { DiffPage } from "./pages";
+ 
+@@ -28,7 +26,6 @@ export function DiffPageView({
+   onView,
+   active,
+   repositories,
+-  store,
+   onDiff,
+   onChanges,
+   onOpenContent,
+@@ -42,7 +39,6 @@ export function DiffPageView({
+   onView(view: "unified" | "split"): void;
+   active: boolean;
+   repositories: ReturnType<typeof useRepos>;
+-  store: DraftStore;
+   onDiff(repo: Repo, target: DiffTarget): void;
+   onChanges(): void;
+   onOpenContent(focusContent?: boolean): void;
+@@ -52,10 +48,6 @@ export function DiffPageView({
+   const { t } = useTranslation();
+   const mobile = useMobile();
+ 
+-  const unsaved = hasUnsavedDraft(useDrafts(store), { deviceId, workspaceId }, page.repoPath, [
+-    page.target.path,
+-  ]);
+-
+   const reader = useRef<{ refresh(): Promise<void> }>(undefined);
+ 
+   const setReader = useCallback((value: { refresh(): Promise<void> } | undefined) => {
+@@ -152,15 +144,6 @@ export function DiffPageView({
+           </IconButton>
+         </div>
+       </div>
+-      {page.target.side !== "commit" && unsaved && (
+-        <p className="shrink-0 border-b border-border px-3 py-2 text-xs">
+-          {t(($) =>
+-            page.target.side === "staged"
+-              ? $.git.draftComparisonStaged
+-              : $.git.draftComparisonWorktree,
+-          )}
+-        </p>
+-      )}
+       <div className={repo?.available ? "flex min-h-0 flex-1 flex-col" : "hidden"}>
+         <DiffView
+           {...{ deviceId, workspaceId }}
+@@ -185,7 +168,6 @@ export function DiffPageView({
+           onScrollPosition={(position) => {
+             page.scroll = position;
+           }}
+-          openLineLabel={unsaved ? t(($) => $.git.openDraftFromDiff) : undefined}
+           onOpenLine={
+             page.target.side === "worktree" || page.target.side === "compare"
+               ? (line, focusContent) => {
+@@ -193,7 +175,7 @@ export function DiffPageView({
+ 
+                   showFile(
+                     { deviceId, workspaceId, path: childPath(page.repoPath, page.target.path) },
+-                    unsaved ? undefined : line,
++                    line,
+                   );
+                 }
+               : undefined
+diff --git a/packages/web/src/workspace/memory.ts b/packages/web/src/workspace/memory.ts
+index 9cb73d5..21a488f 100644
+--- a/packages/web/src/workspace/memory.ts
++++ b/packages/web/src/workspace/memory.ts
+@@ -1,6 +1,6 @@
+ import type { Device } from "@kiteline/shared/protocol";
+ import type { RetainedTerminalScreen } from "../terminal/screens";
+-import { endFileNavigation, type FileSearchMemory } from "../files/file-search-state";
++import type { FileSearchMemory } from "../files/file-search-state";
+ import type { GitBrowseState } from "../git/git";
+ import type { WorkspaceDiscoveryMemory } from "../git/use-repos";
+ import type { WorkspaceTarget } from "../lib/navigation";
+@@ -111,7 +111,6 @@ export class WorkspaceMemories {
+ 
+   clear(): void {
+     for (const record of this.records.values()) {
+-      endFileNavigation(record);
+       for (const { screens } of record.terminalScreens.values()) {
+         screens.dispose();
+       }
+diff --git a/packages/web/src/workspace/pages.ts b/packages/web/src/workspace/pages.ts
+index e46f889..7e2a11f 100644
+--- a/packages/web/src/workspace/pages.ts
++++ b/packages/web/src/workspace/pages.ts
+@@ -1,8 +1,17 @@
+ import type { DiffLineSelection, DiffTarget } from "../git/diff-view";
+ import type { EditingDiffComment } from "../git/diff-comment";
++import { i18n } from "../i18n";
+ import { newId } from "../lib/id";
++import type { FileEdit } from "../files/edit";
++import type { FileReadingView } from "../files/file-view";
+ 
+-export type FilePage = { kind: "file"; id: string; path: string; draftId?: string };
++export type FilePage = {
++  kind: "file";
++  id: string;
++  path: string;
++  view?: FileReadingView;
++  edit?: FileEdit;
++};
+ export type DiffPage = {
+   kind: "diff";
+   id: string;
+@@ -19,10 +28,10 @@ export interface WorkPagesState {
+   active?: string;
+   closingComment?: string;
+ }
+-// A page opened by path gets an opaque identity: Save as, rename and move change its path, and
++// A page opened by path gets an opaque identity: rename and move change its path, and
+ // reopening the former path must create a separate page.
+-export function filePage(path: string, draftId?: string): FilePage {
+-  return { kind: "file", id: `file:${draftId ?? newId()}`, path, draftId };
++export function filePage(path: string): FilePage {
++  return { kind: "file", id: `file:${newId()}`, path };
+ }
+ 
+ export const diffPageId = (repoId: string, target: DiffTarget) =>
+@@ -40,10 +49,7 @@ export function openPage(state: WorkPagesState, page: WorkPage): WorkPagesState
+   const existing = state.items.find(
+     (item) =>
+       item.id === page.id ||
+-      (item.kind === "file" &&
+-        page.kind === "file" &&
+-        ((item.draftId && item.draftId === page.draftId) ||
+-          (item.path && item.path === page.path && (!item.draftId || !page.draftId)))),
++      (item.kind === "file" && page.kind === "file" && item.path === page.path),
+   );
+ 
+   if (existing) {
+@@ -56,7 +62,7 @@ export function openPage(state: WorkPagesState, page: WorkPage): WorkPagesState
+             lineSelection: page.lineSelection ?? existing.lineSelection,
+             comment: existing.comment,
+           }
+-        : page;
++        : existing;
+ 
+     return {
+       ...state,
+@@ -90,6 +96,10 @@ export function closePage(state: WorkPagesState, id: string): WorkPagesState {
+ export function requestClosePage(state: WorkPagesState, id: string): WorkPagesState {
+   const page = state.items.find((item) => item.id === id);
+ 
++  if (page?.kind === "file" && page.edit && !window.confirm(i18n.t(($) => $.files.discardEdit))) {
++    return state;
++  }
++
+   if (page?.kind === "diff" && page.comment?.text) {
+     return { ...state, closingComment: id };
+   }
+diff --git a/packages/web/src/workspace/use-work-pages.ts b/packages/web/src/workspace/use-work-pages.ts
+index c793047..59c57c6 100644
+--- a/packages/web/src/workspace/use-work-pages.ts
++++ b/packages/web/src/workspace/use-work-pages.ts
+@@ -1,8 +1,5 @@
+ import { useEffectEvent, useLayoutEffect, useRef, useState } from "react";
+ import type { Repo } from "@kiteline/shared/protocol";
+-import { useDrafts, type DraftStore, type Draft } from "../files/drafts";
+-import { requestCloseDraft } from "../files/close-draft";
+-import { clearFileNavigationHistory, showDraft } from "../files/navigation";
+ import {
+   currentPath,
+   navigateWorkspace,
+@@ -23,13 +20,11 @@ import {
+ import { workspaceKey, type WorkspaceRecord } from "./memory";
+ 
+ export function useWorkPages(
+-  store: DraftStore,
+   memory: WorkspaceRecord,
+   deviceId: string,
+   workspaceId: string,
+ ): {
+   activePage: WorkPage | undefined;
+-  draftFor: (page: WorkPage) => Draft | undefined;
+   select: (page: WorkPage, options?: NavigationOptions) => void;
+   close: (page: WorkPage) => void;
+   openDiff: (repo: Repo, diff: DiffTarget) => void;
+@@ -43,95 +38,31 @@ export function useWorkPages(
+   const target = { deviceId, workspaceId };
+   const key = workspaceKey(target);
+   const route = useRoute();
+-  const drafts = useDrafts(store);
+   const [state, setState] = useState<WorkPagesState>(() => memory.pages ?? { items: [] });
+   const path = currentPath();
+   const previousPath = useRef<string>(undefined);
+ 
+-  const draftFor = (page: WorkPage) =>
+-    page.kind === "file"
+-      ? drafts.find(
+-          (draft) =>
+-            draft.deviceId === deviceId &&
+-            draft.workspaceId === workspaceId &&
+-            (page.draftId ? draft.id === page.draftId : !!page.path && draft.path === page.path),
+-        )
+-      : undefined;
+-
+   function navigateTo(page?: WorkPage, options: NavigationOptions = {}) {
+-    if (options.replace && options.intent !== "view") {
+-      clearFileNavigationHistory();
+-    }
+-
+     if (page?.kind === "file") {
+-      const draft = draftFor(page);
+-
+-      if (draft) {
+-        showDraft(draft, options);
+-      } else {
+-        navigateWorkspace(
+-          target,
+-          "files",
+-          { file: page.path, draft: undefined, search: undefined },
+-          options,
+-        );
+-      }
++      navigateWorkspace(target, "files", { file: page.path, search: undefined }, options);
+     } else if (page) {
+       navigateWorkspace(target, "git", { repo: page.repoId, search: undefined }, options);
+     } else {
+-      updateWorkspaceQuery(
+-        target,
+-        { file: undefined, draft: undefined },
+-        { replace: true, intent: "open" },
+-      );
++      updateWorkspaceQuery(target, { file: undefined }, { replace: true, intent: "open" });
+     }
+   }
+ 
+-  function reconcileDraftIdentities() {
+-    let next = state;
+-
+-    for (const page of state.items) {
+-      if (page.kind !== "file") {
+-        continue;
+-      }
+-
+-      const draft = draftFor(page);
+-
+-      if (page.draftId && !draft) {
+-        next = closePage(next, page.id);
+-      } else if (draft) {
+-        if (page.draftId !== draft.id || page.path !== draft.path) {
+-          next = {
+-            ...next,
+-            items: next.items.map((item) =>
+-              item.id === page.id ? { ...page, draftId: draft.id, path: draft.path } : item,
+-            ),
+-          };
+-        }
+-      }
+-    }
+-
+-    return next;
+-  }
+-
+   const consumeWorkspacePages = useEffectEvent(() => {
+-    let next = reconcileDraftIdentities();
++    let next = state;
+     let selectedByRoute = false;
+ 
+     if (path !== previousPath.current) {
+       previousPath.current = path;
+       const historical = history.state?.workPage;
+ 
+-      if (route.tool === "files" && (route.query.file || route.query.draft)) {
++      if (route.tool === "files" && route.query.file) {
+         selectedByRoute = true;
+-        const draft = store.find({ ...target, path: route.query.file ?? "" }, route.query.draft);
+-        let draftId = draft?.id;
+-
+-        if (draftId === undefined && !route.query.file) {
+-          draftId = route.query.draft;
+-        }
+-
+-        next = openPage(next, filePage(draft?.path ?? route.query.file ?? "", draftId));
++        next = openPage(next, filePage(route.query.file));
+       } else if (
+         historical?.workspace === key &&
+         next.items.some((page) => page.id === historical.id)
+@@ -159,7 +90,7 @@ export function useWorkPages(
+ 
+   useLayoutEffect(() => {
+     consumeWorkspacePages();
+-  }, [state, drafts, path]);
++  }, [state, path]);
+ 
+   function select(page: WorkPage, options: NavigationOptions = {}) {
+     setState({ ...state, active: page.id });
+@@ -167,14 +98,6 @@ export function useWorkPages(
+   }
+ 
+   function close(page: WorkPage): void {
+-    const draft = draftFor(page);
+-
+-    if (draft) {
+-      requestCloseDraft(store, draft);
+-
+-      return;
+-    }
+-
+     applyPageClose(requestClosePage(state, page.id));
+   }
+ 
+@@ -218,7 +141,6 @@ export function useWorkPages(
+   return {
+     ...state,
+     activePage: state.items.find((item) => item.id === state.active),
+-    draftFor,
+     select,
+     close,
+     openDiff,
+diff --git a/packages/web/src/workspace/work-pages.tsx b/packages/web/src/workspace/work-pages.tsx
+index 8c83fc8..1f287ec 100644
+--- a/packages/web/src/workspace/work-pages.tsx
++++ b/packages/web/src/workspace/work-pages.tsx
+@@ -1,6 +1,6 @@
+ import { useLayoutEffect, useRef, type ReactElement } from "react";
+ import { useTranslation } from "react-i18next";
+-import { Circle, Files, GitCompareArrows, X } from "lucide-react";
++import { Files, GitCompareArrows, X } from "lucide-react";
+ import { ContextMenu, ContextMenuContent, ContextMenuTrigger } from "../components/ui/context-menu";
+ import { MenuItem } from "../components/ui/menu";
+ import { IconButton } from "../components/icon-button";
+@@ -12,8 +12,6 @@ import {
+   DialogHeader,
+   DialogTitle,
+ } from "../components/ui/dialog";
+-import { isDirty } from "../files/drafts";
+-import { draftLabel } from "../files/draft-label";
+ import { diffSourceLabel } from "../git/diff-source-label";
+ import type { useWorkPages } from "./use-work-pages";
+ 
+@@ -69,15 +67,7 @@ export function WorkPages({
+         aria-label={t(($) => $.shell.openWorkPages)}
+       >
+         {pages.items.map((page) => {
+-          const draft = pages.draftFor(page);
+-
+-          let path: string;
+-
+-          if (page.kind === "file") {
+-            path = draft ? draftLabel(draft) : page.path;
+-          } else {
+-            path = page.target.path;
+-          }
++          const path = page.kind === "file" ? page.path : page.target.path;
+ 
+           const source =
+             page.kind === "file" ? t(($) => $.common.files) : diffSourceLabel(t, page.target);
+@@ -97,9 +87,7 @@ export function WorkPages({
+                   render={
+                     <button
+                       title={title}
+-                      aria-label={
+-                        draft && isDirty(draft) ? `${title} · ${t(($) => $.files.unsaved)}` : title
+-                      }
++                      aria-label={title}
+                       aria-current={pages.active === page.id ? "true" : undefined}
+                       onClick={() => pages.select(page)}
+                       className="flex min-h-9 min-w-0 items-center gap-2 px-3 text-sm max-desk:min-h-11"
+@@ -110,14 +98,6 @@ export function WorkPages({
+                         <Files size={14} className="shrink-0" />
+                       )}
+                       <span className="truncate">{path.split("/").at(-1)}</span>
+-                      {draft && isDirty(draft) && (
+-                        <Circle
+-                          size={7}
+-                          fill="currentColor"
+-                          className="shrink-0"
+-                          aria-label={t(($) => $.files.unsaved)}
+-                        />
+-                      )}
+                     </button>
+                   }
+                 />
+diff --git a/packages/web/src/workspace/workspace.tsx b/packages/web/src/workspace/workspace.tsx
+index 654d18e..3bfbc7b 100644
+--- a/packages/web/src/workspace/workspace.tsx
++++ b/packages/web/src/workspace/workspace.tsx
+@@ -38,9 +38,6 @@ import type { useTerminalView } from "../terminal/use-terminal-view";
+ import type { useTerminalFocus } from "../terminal/use-terminal-focus";
+ import type { ReceivedReport } from "../terminal/reports";
+ import type { CliAttachTarget } from "../cli/cli-dialog";
+-import type { DraftStore } from "../files/drafts";
+-import { fileNavigationView } from "../files/navigation";
+-import { endFileNavigation } from "../files/file-search-state";
+ import type { FileAction } from "../files/operation-dialog";
+ import type { GitActions } from "../git/actions";
+ import { useRepos } from "../git/use-repos";
+@@ -86,7 +83,6 @@ export function Workspace({
+   deviceSessions,
+   sessionListErrors,
+   onCliAttach,
+-  store,
+   actions,
+   onUpload,
+   onOperation,
+@@ -111,7 +107,6 @@ export function Workspace({
+   deviceSessions?: DeviceSessions;
+   sessionListErrors: SessionListErrorPresentation;
+   onCliAttach(target: CliAttachTarget): void;
+-  store: DraftStore;
+   actions: GitActions;
+   onUpload(files: File[], folder: string): void;
+   onOperation(action: FileAction, folder: string): void;
+@@ -163,13 +158,6 @@ export function Workspace({
+     memory.presentation = { state: presentation, path };
+   }, [memory, presentation, path]);
+ 
+-  useLayoutEffect(
+-    () => () => {
+-      endFileNavigation(memory);
+-    },
+-    [memory],
+-  );
+-
+   const saveLayout = useCallback(
+     (layout: TerminalLayout) => onLayout(memory, layout),
+     [memory, onLayout],
+@@ -199,7 +187,7 @@ export function Workspace({
+   }
+ 
+   const composeDrafts = useComposeDrafts();
+-  const pages = useWorkPages(store, memory, device.id, workspace.id);
++  const pages = useWorkPages(memory, device.id, workspace.id);
+ 
+   function revealWorkPages(focusContent = false) {
+     if (focusContent) {
+@@ -219,20 +207,6 @@ export function Workspace({
+     });
+   }
+ 
+-  function openSearch() {
+-    if (focusMode.active) {
+-      focusMode.exit();
+-    }
+-
+-    setPresentation((previous) => ({
+-      ...previous,
+-      rightTool: "files",
+-      rightToolsOpen: true,
+-    }));
+-
+-    setMobileTools(true);
+-  }
+-
+   const previousRoute = useRef<typeof route>(undefined);
+   const viewRequest = terminalView.request;
+   const previousViewRequest = useRef(viewRequest);
+@@ -245,9 +219,7 @@ export function Workspace({
+ 
+     const fileSelectionChanged =
+       route.tool === "files" &&
+-      (route.tool !== before?.tool ||
+-        route.query.file !== before?.query.file ||
+-        route.query.draft !== before?.query.draft);
++      (route.tool !== before?.tool || route.query.file !== before?.query.file);
+ 
+     const terminalSelectionChanged =
+       route.tool === "terminal" &&
+@@ -281,7 +253,7 @@ export function Workspace({
+ 
+     if (fileSelectionChanged) {
+       // Opening a source file leaves the selected right tool unchanged.
+-      if (route.query.file || route.query.draft) {
++      if (route.query.file) {
+         revealWorkPages();
+ 
+         return true;
+@@ -427,12 +399,12 @@ export function Workspace({
+ 
+     if (next === "work") {
+       if (pages.activePage) {
+-        pages.select(pages.activePage, fileNavigationView(memory));
++        pages.select(pages.activePage, { intent: "view" });
+       } else {
+-        navigateWorkspace(target, "files", {}, fileNavigationView(memory));
++        navigateWorkspace(target, "files", {}, { intent: "view" });
+       }
+     } else {
+-      navigateWorkspace(target, "terminal", {}, fileNavigationView(memory));
++      navigateWorkspace(target, "terminal", {}, { intent: "view" });
+       requestTerminalView();
+     }
+   }
+@@ -584,14 +556,12 @@ export function Workspace({
+           memory={memory}
+           device={device}
+           workspace={workspace}
+-          store={store}
+           page={pages.activePage?.kind === "file" ? pages.activePage : undefined}
+           focusMode={focusMode}
+           browsing={rightToolsVisible && presentation.rightTool === "files"}
+           gitMarkers={gitMarkers}
+           contentVisible={workPagesVisible && pages.activePage?.kind === "file"}
+           onOpenContent={revealWorkPages}
+-          onOpenSearch={openSearch}
+           onResolvePath={pages.resolvePath}
+           onUpload={onUpload}
+           onOperation={onOperation}
+@@ -599,7 +569,6 @@ export function Workspace({
+         {pages.activePage?.kind === "diff" && (
+           <DiffPageView
+             key={pages.activePage.id}
+-            store={store}
+             page={pages.activePage}
+             deviceId={device.id}
+             workspaceId={workspace.id}
+@@ -650,7 +619,7 @@ export function Workspace({
+                 target,
+                 "git",
+                 { repo: pages.activePage?.kind === "diff" ? pages.activePage.repoId : undefined },
+-                fileNavigationView(memory),
++                { intent: "view" },
+               );
+             }}
+             view={diffView}
+@@ -791,10 +760,8 @@ export function Workspace({
+               }
+             />
+             <GitTool
+-              memory={memory}
+               device={device}
+               workspace={workspace}
+-              store={store}
+               actions={actions}
+               saved={memory.browsing}
+               repositories={repositories}

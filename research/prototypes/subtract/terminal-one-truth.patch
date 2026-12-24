@@ -1,0 +1,5785 @@
+diff --git a/packages/agent/src/agent.ts b/packages/agent/src/agent.ts
+index fb1256d..edd0d2b 100644
+--- a/packages/agent/src/agent.ts
++++ b/packages/agent/src/agent.ts
+@@ -146,6 +146,7 @@ export class Agent {
+   constructor(
+     readonly config: AgentConfig,
+     private readonly identity: Identity,
++    private readonly serverChanged: (version: string) => void = () => {},
+   ) {
+     this.metadata = new MetadataStore(config, (snapshot) =>
+       this.sendEvent({ type: "metadata.snapshot", snapshot }),
+@@ -275,6 +276,7 @@ export class Agent {
+       return;
+     }
+ 
++    await this.sessions.load();
+     await this.schedules.load();
+     if (this.stopped) {
+       return;
+@@ -349,6 +351,7 @@ export class Agent {
+       void readRejection(response).then(({ diagnostic, serverVersion }) => {
+         if (serverVersion !== undefined) {
+           this.serverVersion = serverVersion;
++          this.serverChanged(serverVersion);
+         }
+ 
+         this.connectionError = failure = `HTTP ${response.statusCode}. ${diagnostic}`;
+diff --git a/packages/agent/src/doctor.ts b/packages/agent/src/doctor.ts
+index d6de6f6..f9cf160 100644
+--- a/packages/agent/src/doctor.ts
++++ b/packages/agent/src/doctor.ts
+@@ -157,8 +157,8 @@ export async function diagnose(
+   for (const session of runtime.sessions) {
+     add(
+       `Terminal ${session.id}`,
+-      `${session.state}; recording=${session.webStatus}${session.webReason ? `; ${session.webReason}` : ""}`,
+-      session.webStatus === "unavailable" ? "warn" : "ok",
++      session.state,
++      "ok",
+     );
+   }
+ 
+diff --git a/packages/agent/src/follow.ts b/packages/agent/src/follow.ts
+new file mode 100644
+index 0000000..1551fbc
+--- /dev/null
++++ b/packages/agent/src/follow.ts
+@@ -0,0 +1,95 @@
++import { createHash } from "node:crypto";
++import { existsSync } from "node:fs";
++import { mkdir, mkdtemp, open, readFile, rename, rm } from "node:fs/promises";
++import { join } from "node:path";
++import { execFile } from "node:child_process";
++import { promisify } from "node:util";
++import { packageNames } from "@kiteline/shared/artifacts";
++import { AppError } from "@kiteline/shared/protocol";
++
++/**
++ * Fetch the program that matches the server. The server can already run any command on this device
++ * through a terminal, so taking the program from it does not extend what it is trusted with.
++ */
++export async function fetchProgram(
++  dataDir: string,
++  server: string,
++  version: string,
++): Promise<string> {
++  const programs = join(dataDir, "program");
++  const directory = join(programs, version);
++
++  if (existsSync(directory)) {
++    return directory;
++  }
++
++  const platform = process.platform === "darwin" ? "macos" : "linux";
++  const target = `${platform}-${process.arch === "arm64" ? "arm64" : "amd64"}` as const;
++  const { archive } = packageNames("agent", version, target);
++  const url = new URL(`/downloads/agent/${version}/${archive}`, server);
++
++  await mkdir(programs, { recursive: true, mode: 0o700 });
++  const temporary = await mkdtemp(join(programs, ".new-"));
++
++  try {
++    const expected = (await (await request(`${url.href}.sha256`)).text()).trim().split(/\s+/)[0];
++    const file = await open(join(temporary, archive), "wx", 0o600);
++    const hash = createHash("sha256");
++
++    try {
++      for await (const chunk of (await request(url.href)).body!) {
++        hash.update(chunk);
++        await file.write(chunk);
++      }
++    } finally {
++      await file.close();
++    }
++
++    if (hash.digest("hex") !== expected) {
++      throw new AppError("io_error", "Agent program checksum does not match");
++    }
++
++    const unpacked = join(temporary, "program");
++
++    await mkdir(unpacked);
++
++    await promisify(execFile)("tar", [
++      "-xzf",
++      join(temporary, archive),
++      "--strip-components=1",
++      "-C",
++      unpacked,
++    ]);
++
++    const release = JSON.parse(await readFile(join(unpacked, "release.json"), "utf8"));
++
++    if (release.version !== version) {
++      throw new AppError("io_error", "Agent program has an unexpected version");
++    }
++
++    await rename(unpacked, directory);
++
++    return directory;
++  } finally {
++    await rm(temporary, { recursive: true, force: true });
++  }
++}
++
++async function request(url: string): Promise<Response> {
++  const response = await fetch(url, { redirect: "error" });
++
++  if (!response.ok) {
++    throw new AppError("io_error", `Agent program download failed: HTTP ${response.status}`);
++  }
++
++  return response;
++}
++
++/** Become the other program under the same PID, so no service manager has to take part. */
++export function become(directory: string): never {
++  const node = join(directory, "runtime/bin/node");
++
++  return process.execve!(node, [node, join(directory, "agent/dist/main.js"), "run"], {
++    ...process.env,
++  } as Record<string, string>);
++}
+diff --git a/packages/agent/src/main.ts b/packages/agent/src/main.ts
+index b79ee25..44649ee 100644
+--- a/packages/agent/src/main.ts
++++ b/packages/agent/src/main.ts
+@@ -106,7 +106,28 @@ async function runAgent(): Promise<void> {
+       return;
+     }
+ 
+-    agent = new Agent(config, identity);
++    let following = false;
++
++    agent = new Agent(config, identity, (version) => {
++      if (following || typeof process.execve !== "function") {
++        return;
++      }
++
++      following = true;
++
++      void (async () => {
++        const { become, fetchProgram } = await import("./follow.js");
++        const directory = await fetchProgram(config.dataDir, identity.server, version);
++
++        console.log(`Following the server from ${appVersion} to ${version}`);
++        await close();
++        become(directory);
++      })().catch((error: unknown) => {
++        following = false;
++        console.error("Could not follow the server version:", error);
++      });
++    });
++
+     await agent.start();
+     if (!stopping) {
+       console.log(`Agent ${identity.deviceId} connecting to ${identity.server}`);
+diff --git a/packages/agent/src/terminal/channels.ts b/packages/agent/src/terminal/channels.ts
+index 680654e..9033b71 100644
+--- a/packages/agent/src/terminal/channels.ts
++++ b/packages/agent/src/terminal/channels.ts
+@@ -47,10 +47,6 @@ class WebBackend {
+   ) {}
+ 
+   start(target: StartTarget) {
+-    if (target.webStatus !== "available") {
+-      throw new AppError("recording_unavailable", "Terminal recording is unavailable");
+-    }
+-
+     const { id, sessionId } = this.channel;
+ 
+     void this.recorder
+@@ -59,7 +55,6 @@ class WebBackend {
+         sessionId,
+         attachmentId: id,
+         history: this.history,
+-        historyGap: target.historyGap,
+       })
+       .catch(this.actions.fail);
+   }
+@@ -207,13 +202,13 @@ export class TerminalChannels {
+       response.socket.setKeepAlive(true, limits.tcpKeepAliveDelayMs),
+     );
+ 
+-    socket.on("open", () => {
++    const open = async () => {
+       heartbeat(socket);
+       try {
+-        const status = this.sessions.channelOpenStatus({
++        const target = {
+           sessionId: string(params.sessionId),
+           workspaceId: string(params.workspaceId),
+-        });
++        };
+ 
+         const actions: ChannelActions = {
+           fail: (error) => this.fail(id, error),
+@@ -221,6 +216,7 @@ export class TerminalChannels {
+         };
+ 
+         if (params.mode === "tty") {
++          this.sessions.channelStartTarget(target.sessionId);
+           if (params.history !== undefined) {
+             throw new AppError("invalid_argument", "TTY attach does not accept history");
+           }
+@@ -245,8 +241,9 @@ export class TerminalChannels {
+             throw new AppError("invalid_argument", "Invalid history range");
+           }
+ 
+-          if (status.webStatus !== "available") {
+-            throw new AppError("recording_unavailable", "Terminal recording is unavailable");
++          await this.sessions.recorded(target);
++          if (this.entries.get(id) !== channel) {
++            return;
+           }
+ 
+           channel.backend = new WebBackend(channel, this.sessions.recorder, history, actions);
+@@ -264,7 +261,9 @@ export class TerminalChannels {
+       } catch (error) {
+         this.fail(id, error);
+       }
+-    });
++    };
++
++    socket.on("open", () => void open());
+ 
+     socket.on("message", (raw, binary) => {
+       try {
+diff --git a/packages/agent/src/terminal/recorder.ts b/packages/agent/src/terminal/recorder.ts
+index 07f730e..7c4926d 100644
+--- a/packages/agent/src/terminal/recorder.ts
++++ b/packages/agent/src/terminal/recorder.ts
+@@ -1,4 +1,4 @@
+-import { limits, type Reply } from "@kiteline/shared/protocol";
++import { limits } from "@kiteline/shared/protocol";
+ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+ import { randomUUID } from "node:crypto";
+ import { resolve } from "node:path";
+@@ -6,13 +6,10 @@ import { finished } from "node:stream/promises";
+ import type { Readable, Writable } from "node:stream";
+ import { AppError, OperationError, asError } from "@kiteline/shared/protocol";
+ import {
+-  recorderShutdown,
+-  type CreateTerminal,
+   type RecorderCall,
+   type RecorderConfig,
+   type RecorderMessage,
+   type RecorderRequest,
+-  type TerminalIdentity,
+ } from "@kiteline/shared/protocol/ipc";
+ import { JsonWriter, readLines } from "@kiteline/shared/protocol/stdio";
+ import { internalNodeEnvironment } from "@kiteline/shared/terminal/node";
+@@ -24,23 +21,15 @@ export const recorderEntry = resolve(
+   "../../../terminal-recorder/dist/main.js",
+ );
+ 
++const forceKillMs = 10_000;
++const pingInterval = 2000;
++const pingTimeout = 6000;
++
+ interface Pending {
+   resolve: (value: unknown) => void;
+   reject: (error: Error) => void;
+   timer?: NodeJS.Timeout;
+   readOnly: boolean;
+-  onReply?: (reply: Reply) => void;
+-  onRecorderExit?: () => void;
+-}
+-
+-export interface ReplyObserver {
+-  onSubmitted?: () => void;
+-  onReply: (reply: Reply) => void;
+-  onRecorderExit?: () => void;
+-  afterTimeout?: {
+-    until: Promise<unknown>;
+-    onReply: (reply: Reply) => void;
+-  };
+ }
+ 
+ interface Instance {
+@@ -57,11 +46,6 @@ interface Instance {
+   failure?: string;
+ }
+ 
+-export interface Creation {
+-  result: Promise<TerminalIdentity>;
+-  cancel: () => Promise<void>;
+-}
+-
+ interface RecorderEvents {
+   message(message: RecorderMessage): void;
+   exit(reason: string): void;
+@@ -207,6 +191,7 @@ export class Recorder {
+       .finally(() => this.exited(instance, code, signal));
+ 
+     instance.writer = new JsonWriter(stdin);
++    this.watch(instance);
+     stderr.on("data", (data: Buffer) => process.stderr.write(data));
+     stdin.on("error", () => {});
+ 
+@@ -225,7 +210,6 @@ export class Recorder {
+           if (pending) {
+             instance.pending.delete(message.reply.id);
+             clearTimeout(pending.timer);
+-            pending.onReply?.(message.reply);
+             if (message.reply.outcome === "succeeded") {
+               pending.resolve(message.reply.result);
+             } else if (message.reply.outcome === "failed") {
+@@ -252,6 +236,40 @@ export class Recorder {
+     );
+   }
+ 
++  // tmux keeps every screen, so replacing a recorder that stopped answering loses nothing.
++  private watch(instance: Instance) {
++    let answered = Date.now();
++
++    const timer = setInterval(() => {
++      if (instance.stopping) {
++        clearInterval(timer);
++
++        return;
++      }
++
++      if (Date.now() - answered > pingTimeout) {
++        clearInterval(timer);
++        instance.failure = "Terminal recorder stopped answering";
++        void this.stop(instance, true).catch(console.error);
++
++        return;
++      }
++
++      const id = randomUUID();
++      const answer = () => (answered = Date.now());
++
++      instance.pending.set(id, { resolve: answer, reject: () => {}, readOnly: true });
++
++      try {
++        this.write(instance, { type: "ping", id });
++      } catch {
++        instance.pending.delete(id);
++      }
++    }, pingInterval);
++
++    timer.unref();
++  }
++
+   private exited(
+     instance: Instance,
+     code: number | null = null,
+@@ -280,7 +298,6 @@ export class Recorder {
+     console.error(reason);
+     for (const pending of instance.pending.values()) {
+       clearTimeout(pending.timer);
+-      pending.onRecorderExit?.();
+ 
+       pending.reject(
+         pending.readOnly
+@@ -295,160 +312,17 @@ export class Recorder {
+     instance.finish();
+   }
+ 
+-  async request<T>(message: RecorderCall, observer?: ReplyObserver): Promise<T> {
+-    return this.call<T>(await this.ensure(), message, undefined, observer);
+-  }
+-
+-  async endSession(
+-    sessionId: string,
+-    options: { terminateProgram?: () => Promise<void> } = {},
+-  ): Promise<void> {
+-    const instance = this.instance;
+-
+-    if (!instance) {
+-      return;
+-    }
+-
+-    let receipt: Reply | undefined;
+-    let termination: Promise<void> | undefined;
+-    const terminateProgram = options.terminateProgram;
+-
+-    const terminate = terminateProgram
+-      ? (): Promise<void> => (termination ??= terminateProgram())
+-      : undefined;
+-
+-    const finishStopping = async (): Promise<void> => {
+-      if (terminate) {
+-        await terminate();
+-      }
+-
+-      // The instance is unavailable for writes before its buffered end results finish draining.
+-      await instance.done;
+-    };
+-
+-    let failure: { error: unknown } | undefined;
+-
+-    try {
+-      await instance.ready;
+-      if (!instance.stopping) {
+-        await this.call(instance, { type: "end", sessionId }, undefined, {
+-          // Timeout terminates the program but retains this FIFO request for its final result.
+-          onTimeout: terminate,
+-          onReply: (reply) => {
+-            receipt = reply;
+-          },
+-        });
+-      }
+-    } catch (error) {
+-      failure = { error };
+-    }
+-
+-    try {
+-      if (instance.stopping) {
+-        await finishStopping();
+-
+-        return;
+-      }
+-
+-      if (failure) {
+-        const { error } = failure;
+-
+-        if (!receipt) {
+-          if (!terminate && error instanceof AppError && error.code === "recording_unavailable") {
+-            if (!(error instanceof OperationError) || error.outcome === "failed") {
+-              return;
+-            }
+-          }
+-
+-          // A missing acknowledgement cannot authorize termination after a definite send failure.
+-          throw error;
+-        }
+-
+-        if (receipt.outcome === "failed" && receipt.error.code === "recording_unavailable") {
+-          return;
+-        }
+-
+-        if (receipt.outcome === "failed" || !terminate) {
+-          throw error;
+-        }
+-
+-        await terminate();
+-      }
+-    } finally {
+-      if (termination) {
+-        await termination;
+-      }
+-    }
+-
+-    if (instance.stopping) {
+-      await finishStopping();
+-    }
+-  }
+-
+-  create(message: CreateTerminal, observer?: ReplyObserver): Creation {
+-    const instance = this.ensure();
++  async request<T>(message: RecorderCall): Promise<T> {
++    const instance = await this.ensure();
+     const id = randomUUID();
+ 
+-    return {
+-      result: instance.then((owner) =>
+-        this.call<TerminalIdentity>(owner, { type: "create", ...message }, id, observer),
+-      ),
+-      cancel: async () => {
+-        const owner = await instance.catch(() => undefined);
+-
+-        if (!owner || owner.finished) {
+-          return;
+-        }
+-
+-        try {
+-          await this.call(owner, {
+-            type: "cancelCreate",
+-            sessionId: message.sessionId,
+-            createId: id,
+-          });
+-        } catch {
+-          // Only this recorder's empty process set can replace its failed acknowledgement.
+-          await this.stop(owner, true);
+-        }
+-      },
+-    };
+-  }
+-
+-  private call<T>(
+-    instance: Instance,
+-    message: RecorderCall,
+-    id = randomUUID(),
+-    callbacks?: ReplyObserver & {
+-      onTimeout?: () => Promise<void>;
+-    },
+-  ): Promise<T> {
+     return new Promise<T>((resolve, reject) => {
+       // Redraw's control deadlines already exclude time spent under output backpressure.
+       const timer =
+         message.type === "redraw"
+           ? undefined
+           : setTimeout(() => {
+-              if (callbacks?.onTimeout) {
+-                void callbacks.onTimeout().catch((error: unknown) => {
+-                  instance.pending.delete(id);
+-                  reject(error);
+-                });
+-
+-                return;
+-              }
+-
+-              // A timed-out create can still prove tmux started before the program ended.
+-              if (callbacks?.afterTimeout) {
+-                const pending: Map<string, Pending> = instance.pending;
+-
+-                request.onReply = callbacks.afterTimeout.onReply;
+-
+-                void callbacks.afterTimeout.until.then((): void => {
+-                  pending.delete(id);
+-                });
+-              } else {
+-                instance.pending.delete(id);
+-              }
++              instance.pending.delete(id);
+ 
+               reject(
+                 new OperationError(
+@@ -459,19 +333,15 @@ export class Recorder {
+               );
+             }, limits.interactionTimeout);
+ 
+-      const request: Pending = {
++      instance.pending.set(id, {
+         resolve: (value) => resolve(value as T),
+         reject,
+         timer,
+         readOnly: message.type === "snapshot" || message.type === "wait",
+-        onReply: callbacks?.onReply,
+-        onRecorderExit: callbacks?.onRecorderExit,
+-      };
++      });
+ 
+-      instance.pending.set(id, request);
+       try {
+         this.write(instance, { ...message, id } as RecorderRequest);
+-        callbacks?.onSubmitted?.();
+       } catch (error) {
+         clearTimeout(timer);
+         instance.pending.delete(id);
+@@ -529,7 +399,7 @@ export class Recorder {
+ 
+       const deadline: NodeJS.Timeout = setTimeout(
+         (): void => this.terminate(instance),
+-        recorderShutdown.agentForceKillMs,
++        forceKillMs,
+       );
+ 
+       instance.writer?.close();
+diff --git a/packages/agent/src/terminal/rpc.ts b/packages/agent/src/terminal/rpc.ts
+index 16daf38..c0ff671 100644
+--- a/packages/agent/src/terminal/rpc.ts
++++ b/packages/agent/src/terminal/rpc.ts
+@@ -48,17 +48,12 @@ export async function terminalRpc(
+       return sessions.rename(
+         { workspaceId: string(params.workspaceId), sessionId: string(params.sessionId) },
+         string(params.name, "name", limits.nameLength),
+-      ) satisfies RpcResult<typeof method>;
++      ) satisfies Promise<RpcResult<typeof method>>;
+     case "sessions.end":
+       return sessions.end({
+         workspaceId: string(params.workspaceId),
+         sessionId: string(params.sessionId),
+       }) satisfies Promise<RpcResult<typeof method>>;
+-    case "sessions.recover":
+-      return sessions.recover({
+-        workspaceId: string(params.workspaceId),
+-        sessionId: string(params.sessionId),
+-      }) satisfies RpcResult<typeof method>;
+     case "sessions.redraw":
+       return sessions.redraw({
+         workspaceId: string(params.workspaceId),
+diff --git a/packages/agent/src/terminal/sessions.ts b/packages/agent/src/terminal/sessions.ts
+index f2f7957..1534f9a 100644
+--- a/packages/agent/src/terminal/sessions.ts
++++ b/packages/agent/src/terminal/sessions.ts
+@@ -1,156 +1,57 @@
+-import { agentLimits } from "../limits.js";
+-import { recorderStartupCheckFailed } from "@kiteline/shared/protocol/ipc";
+ import { randomBytes } from "node:crypto";
+-import { access, rm } from "node:fs/promises";
+-import { constants, lstatSync, mkdirSync, type Stats } from "node:fs";
+-import { dirname, join } from "node:path";
+-import { setTimeout as delay } from "node:timers/promises";
++import { mkdirSync } from "node:fs";
++import { access, readdir, rm } from "node:fs/promises";
++import { constants } from "node:fs";
++import { join } from "node:path";
+ import {
+   AppError,
+-  OperationError,
+   asError,
+   defaultTerminalOperationTimeoutMs,
+   defaultTerminalWaitTimeoutMs,
+-  limits,
+   parseInputPosition,
++  parseScreenOptions,
+   parseScreenWait,
+   parseSessionInput,
+-  parseScreenOptions,
+   parseTerminalCols,
+   parseTerminalRows,
+   parseTerminalTimeoutMs,
+   string,
+-  type Session,
+   type AgentEvent,
+-  type KitelineError,
+-  type Reply,
+   type RpcResult,
+-  type TerminalEndedResult,
+   type ScreenOptions,
+-  type SnapshotResult,
+   type ScreenWaitResult,
++  type Session,
++  type SnapshotResult,
++  type TerminalEndedResult,
+ } from "@kiteline/shared/protocol";
+-import type {
+-  CreateTerminal,
+-  RecorderMessage,
+-  TerminalIdentity,
+-} from "@kiteline/shared/protocol/ipc";
++import type { RecorderMessage } from "@kiteline/shared/protocol/ipc";
+ import {
++  createTerminal,
++  inspectTerminal,
+   killTerminalServer,
+-  writePendingTerminalConfig,
+-  readPaneLife,
+   sessionFiles,
+-  tmux,
+-  tmuxServerMissing,
++  updateTerminalRecord,
++  type TerminalRecord,
+ } from "@kiteline/shared/terminal/node";
+-import { startTerminalServer } from "@kiteline/shared/terminal/windows";
++import { agentLimits } from "../limits.js";
+ import type { AgentConfig } from "../config.js";
+ import type { MetadataStore } from "../metadata.js";
+-import { Recorder, type Creation, type ReplyObserver } from "./recorder.js";
++import { Recorder } from "./recorder.js";
+ import { sessionIdBytes } from "./paths.js";
+ 
++const sessionIdAttempts = 8;
+ const retainedEndedSessions = 64;
+-const tmuxClientExitGraceMs: number = 250;
++const sessionDirectory = new RegExp(`^[0-9a-f]{${sessionIdBytes * 2}}$`);
+ 
+ interface Managed {
+   session: Session;
+   socket: string;
+-  creation?: Promise<Session>;
+-  paneStartup: PaneStartup;
+-  createRequest?: Creation;
+-  server?: Awaited<ReturnType<typeof startTerminalServer>>;
+-  cleanup?: { confirmationFailed: AbortSignal; outcome: Promise<EndOutcome> };
+-  recovery?: Promise<void>;
+-  ending?: boolean;
+-  program: ProgramState;
+-  recordingInterrupted: AbortController;
+-}
+-
+-type PaneStartup =
+-  | { kind: "not-started"; lateReason?: string }
+-  | { kind: "pending" }
+-  | { kind: "unclaimed-config" }
+-  | { kind: "possibly-started" }
+-  | { kind: "rejected"; lateReason?: string };
+-
+-function advancePaneStartup(item: Managed, next: PaneStartup): boolean {
+-  switch (item.paneStartup.kind) {
+-    case "not-started":
+-      if (next.kind !== "pending") {
+-        return false;
+-      }
+-
+-      break;
+-    case "pending":
+-      break;
+-    case "unclaimed-config":
+-      if (next.kind !== "not-started" && next.kind !== "possibly-started") {
+-        return false;
+-      }
+-
+-      break;
+-    case "possibly-started":
+-      // A late rejection cannot revoke a live session already published after a timeout.
+-      if (next.kind !== "rejected" || item.session.state === "running") {
+-        return false;
+-      }
+-
+-      break;
+-    case "rejected":
+-      return false;
+-  }
+-
+-  item.paneStartup = next;
+-
+-  return true;
+-}
+-
+-type ProgramState =
+-  | {
+-      status: "awaiting-end";
+-      settled: Promise<TerminalEndedResult>;
+-      resolve: (result: TerminalEndedResult) => void;
+-    }
+-  | { status: "ended"; result: TerminalEndedResult };
+-
+-type EndOutcome =
+-  | { kind: "unconfirmed"; error: unknown }
+-  | { kind: "retained"; error: AppError }
+-  | { kind: "released"; error?: unknown };
+-
+-function creationErrorAfterCleanup(
+-  { paneStartup, session }: Managed,
+-  creationFailure: KitelineError,
+-  cleanup: EndOutcome,
+-): OperationError {
+-  const failure: KitelineError = { ...creationFailure };
+-
+-  if (failure.code === recorderStartupCheckFailed) {
+-    failure.code = "unsupported";
+-  }
+-
+-  if (paneStartup.kind === "rejected" && paneStartup.lateReason !== undefined) {
+-    failure.message += `; terminal startup rejected: ${paneStartup.lateReason}`;
+-  } else if (paneStartup.kind === "not-started" && paneStartup.lateReason !== undefined) {
+-    failure.message += `; recorder failed before launch: ${paneStartup.lateReason}`;
+-  }
+-
+-  if ("error" in cleanup) {
+-    failure.message += `; terminal cleanup failed: ${asError(cleanup.error).message}`;
+-  }
+-
+-  if (paneStartup.kind === "not-started") {
+-    return OperationError.from(failure, "failed");
+-  }
+-
+-  return OperationError.from(failure, "unknown", { sessionId: session.id });
+-}
+-
+-type TerminationEvidence = Pick<TerminalEndedResult, "exitCode" | "explicit">;
+-
+-interface TerminalTermination {
+-  confirmed: Promise<TerminationEvidence>;
+-  closed: Promise<void>;
++  explicit: boolean;
++  fault?: string;
++  recording?: Promise<void>;
++  releasing?: Promise<void>;
++  ended: Promise<TerminalEndedResult>;
++  settle: (result: TerminalEndedResult) => void;
+ }
+ 
+ interface SessionTarget {
+@@ -172,51 +73,14 @@ interface SessionEvents {
+   notice(message: Extract<AgentEvent, { type: "terminal.notice" }>): void;
+ }
+ 
+-type TerminalFacts =
+-  | { kind: "missing" }
+-  | {
+-      kind: "pane";
+-      identity: TerminalIdentity;
+-      alive: boolean;
+-      cols: number;
+-      rows: number;
+-      exitCode: number | null;
+-    };
+-
+-interface RemovalEvidence {
+-  reason?: "end" | "startup-failed";
+-  recorderEnded?: TerminalEndedResult;
+-  pane?: TerminalFacts;
+-}
+-
+-function missingSession(): AppError {
+-  return new AppError("not_found", "Terminal session does not exist");
+-}
+-
+-function waitFor<T>(operation: Promise<T>, signal: AbortSignal) {
+-  return new Promise<T>((resolve, reject) => {
+-    const abort = () => reject(signal.reason);
+-
+-    if (signal.aborted) {
+-      reject(signal.reason);
+-
+-      return;
+-    }
+-
+-    signal.addEventListener("abort", abort, { once: true });
+-    operation.then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
+-  });
+-}
+-
++// The private tmux server owns the program, its screen, its history and its registration. This
++// table is a cache of what those servers say, so an agent can stop, crash or be replaced at will.
+ export class Sessions {
+   readonly recorder: Recorder;
+   private records = new Map<string, Managed>();
+   private ended = new Map<string, { workspaceId: string; result: TerminalEndedResult }>();
+-  private jobs = new Set<Promise<unknown>>();
+-  private readonly directoryRemovals = new Set<Promise<void>>();
+   private closing = false;
+-  private checking = false;
+-  private lifeTimer: NodeJS.Timeout;
++
+   constructor(
+     private config: AgentConfig,
+     private metadata: MetadataStore,
+@@ -227,413 +91,125 @@ export class Sessions {
+       {
+         message: (message) => this.message(message),
+         exit: (reason) => {
++          this.events.recorderExited(reason);
+           for (const item of this.records.values()) {
+-            // A newly registered creation may still be waiting for a replacement recorder.
+-            if (
+-              item.paneStartup.kind !== "possibly-started" &&
+-              item.paneStartup.kind !== "rejected"
+-            ) {
+-              continue;
+-            }
+-
+-            this.recordingFailed(item, item.session.webReason ?? reason);
++            this.interrupted(item, reason);
+           }
+-
+-          // Displays can still be waiting for their final frames after removal from records.
+-          this.events.recorderExited(reason);
+         },
+       },
+     );
+-
+-    this.lifeTimer = setInterval(() => {
+-      void this.track(this.checkUnavailable()).catch(console.error);
+-    }, 2000);
+-
+-    this.lifeTimer.unref();
+-  }
+-
+-  list(workspaceId?: string) {
+-    return {
+-      sessions: [...this.records.values()]
+-        .map((item) => item.session)
+-        .filter((session) => !workspaceId || session.workspaceId === workspaceId),
+-    };
+   }
+ 
+-  private get(
+-    { sessionId, workspaceId }: { sessionId: string; workspaceId?: string },
+-    access: "operate" | "include-ended" = "operate",
+-  ): Managed {
+-    const item: Managed | undefined = this.records.get(sessionId);
++  /** Adopt every terminal that outlived the previous agent. */
++  async load(): Promise<void> {
++    const names = await readdir(this.config.runDir).catch(() => []);
+ 
+-    if (!item || (workspaceId && item.session.workspaceId !== workspaceId)) {
+-      throw missingSession();
+-    }
+-
+-    if (access === "operate" && item.program.status === "ended") {
+-      throw new AppError("busy", "The terminal program has ended and cleanup is pending");
+-    }
+-
+-    return item;
+-  }
+-
+-  private recording(target: SessionTarget) {
+-    const item: Managed = this.get(target);
+-
+-    if (item.session.webStatus !== "available" || item.ending) {
+-      throw new AppError("recording_unavailable", "Recover terminal recording first");
+-    }
+-
+-    return item.session;
+-  }
+-
+-  private recordingForRpc(params: Record<string, unknown>) {
+-    return this.recording({
+-      sessionId: string(params.sessionId),
+-      workspaceId: string(params.workspaceId),
+-    });
+-  }
+-
+-  private observationTarget(params: Record<string, unknown>): Managed | TerminalEndedResult {
+-    const target = { workspaceId: string(params.workspaceId), sessionId: string(params.sessionId) };
+-    const retained = this.ended.get(target.sessionId);
+-
+-    if (retained?.workspaceId === target.workspaceId) {
+-      return retained.result;
+-    }
+-
+-    const item: Managed = this.get(target, "include-ended");
+-
+-    if (item.program.status === "ended") {
+-      return item.program.result;
+-    }
+-
+-    if (!item.cleanup) {
+-      this.recording(target);
+-    }
+-
+-    return item;
+-  }
+-
+-  private projectEnded(result: TerminalEndedResult, options: ScreenOptions): TerminalEndedResult {
+-    if (options.attrs || !result.snapshot) {
+-      return result;
+-    }
+-
+-    return {
+-      ...result,
+-      snapshot: {
+-        ...result.snapshot,
+-        screen: result.snapshot.screen.map(({ text, wrapped }) => ({ text, wrapped })),
+-      },
+-    };
+-  }
+-
+-  private settleEnd(item: Managed, result: TerminalEndedResult): void {
+-    if (item.program.status === "ended") {
+-      return;
+-    }
+-
+-    const waiting: ProgramState = item.program;
+-
+-    item.program = { status: "ended", result };
+-    waiting.resolve(result);
+-    item.recordingInterrupted.abort();
+-  }
+-
+-  private async observe<T extends Exclude<SnapshotResult | ScreenWaitResult, TerminalEndedResult>>(
+-    target: Managed | TerminalEndedResult,
+-    options: ScreenOptions,
+-    read: (session: Session) => Promise<T | { reason: "ended" }>,
+-    signal?: AbortSignal,
+-    deadline?: number,
+-  ): Promise<T | TerminalEndedResult> {
+-    if ("reason" in target) {
+-      return this.projectEnded(target, options);
+-    }
+-
+-    const item = target;
+-
+-    try {
+-      if (item.cleanup) {
+-        const ended: TerminalEndedResult = await this.waitForEnd(
+-          item,
+-          item.cleanup.confirmationFailed,
+-          signal,
+-          deadline,
+-        );
+-
+-        return this.projectEnded(ended, options);
+-      }
+-
+-      const observed = await this.readObservation(
+-        item,
+-        () =>
+-          read(
+-            this.recording({ workspaceId: item.session.workspaceId, sessionId: item.session.id }),
+-          ),
+-        signal,
+-        deadline,
+-      );
+-
+-      if (observed.reason === "matched") {
+-        return observed;
+-      }
+-
+-      if (item.program.status === "ended") {
+-        return this.projectEnded(item.program.result, options);
+-      }
+-
+-      if (observed.reason === "ended") {
+-        throw new AppError("recording_unavailable", "Terminal end result is unavailable");
+-      }
+-
+-      return observed;
+-    } catch (error) {
+-      if (item.cleanup) {
+-        await this.waitForEnd(item, item.cleanup.confirmationFailed, signal, deadline).catch(
+-          () => {},
+-        );
+-      }
+-
+-      if (item.program.status === "ended") {
+-        return this.projectEnded(item.program.result, options);
+-      }
+-
+-      throw error;
+-    }
+-  }
++    await Promise.all(
++      names
++        .filter((name) => sessionDirectory.test(name))
++        .map(async (id) => {
++          const directory = join(this.config.runDir, id);
++          const { socket } = sessionFiles(directory);
+ 
+-  private async waitForEnd(
+-    item: Managed,
+-    confirmationFailed: AbortSignal,
+-    signal?: AbortSignal,
+-    deadline?: number,
+-  ): Promise<TerminalEndedResult> {
+-    if (item.program.status === "ended") {
+-      return item.program.result;
+-    }
+-
+-    const expired = new AbortController();
+-    let timer: NodeJS.Timeout | undefined;
+-
+-    const timeout = (): void =>
+-      expired.abort(new AppError("recording_unavailable", "Terminal end result is still pending"));
+-
+-    if (deadline !== undefined) {
+-      if (Date.now() >= deadline) {
+-        timeout();
+-      } else {
+-        timer = setTimeout(timeout, deadline - Date.now());
+-      }
+-    }
+-
+-    const interrupted = AbortSignal.any([
+-      confirmationFailed,
+-      expired.signal,
+-      ...(signal ? [signal] : []),
+-    ]);
+-
+-    try {
+-      return await waitFor(item.program.settled, interrupted);
+-    } finally {
+-      clearTimeout(timer);
+-    }
+-  }
+-
+-  private async readObservation<T>(
+-    item: Managed,
+-    read: () => Promise<T>,
+-    signal?: AbortSignal,
+-    deadline?: number,
+-  ): Promise<T> {
+-    signal?.throwIfAborted();
+-    const reading = read();
+-
+-    if (deadline === undefined) {
+-      return signal ? waitFor(reading, signal) : reading;
+-    }
+-
+-    const finished = new AbortController();
+-    let timer: NodeJS.Timeout | undefined;
+-
+-    const recordingIsHealthy = (): boolean =>
+-      !this.closing &&
+-      !item.cleanup &&
+-      !item.ending &&
+-      item.session.webStatus === "available" &&
+-      item.program.status === "awaiting-end";
+-
+-    const unavailable = async (): Promise<never> => {
+-      for (;;) {
+-        if (recordingIsHealthy()) {
+-          if (item.recordingInterrupted.signal.aborted) {
+-            item.recordingInterrupted = new AbortController();
+-          }
+-
+-          const interrupted = AbortSignal.any([item.recordingInterrupted.signal, finished.signal]);
++          try {
++            const found = await inspectTerminal(socket);
+ 
+-          await new Promise<void>((resolve) => {
+-            if (interrupted.aborted) {
+-              resolve();
++            if (found) {
++              this.register(id, found.record);
++              // One terminal that cannot be recorded must not delay the agent or its other terminals.
++              void this.record(id);
+             } else {
+-              interrupted.addEventListener("abort", () => resolve(), { once: true });
++              await rm(directory, { recursive: true, force: true });
+             }
+-          });
+-        }
+-
+-        finished.signal.throwIfAborted();
+-        const remaining = deadline - Date.now();
+-
+-        if (remaining > 0) {
+-          const elapsed = new Promise<void>((resolve) => {
+-            timer = setTimeout(resolve, remaining);
+-          });
+-
+-          await waitFor(elapsed, finished.signal);
+-        }
+-
+-        finished.signal.throwIfAborted();
+-        if (recordingIsHealthy()) {
+-          continue;
+-        }
+-
+-        throw new AppError("recording_unavailable", "Terminal end result is still pending");
+-      }
+-    };
+-
+-    try {
+-      const observed = Promise.race([reading, unavailable()]);
+-
+-      return await (signal ? waitFor(observed, signal) : observed);
+-    } finally {
+-      finished.abort();
+-      clearTimeout(timer);
+-    }
+-  }
+-
+-  snapshot(
+-    params: Record<string, unknown>,
+-    signal?: AbortSignal,
+-  ): Promise<RpcResult<"sessions.snapshot">> {
+-    const target = this.observationTarget(params);
+-    const options = parseScreenOptions(params);
+-
+-    return this.observe<Exclude<SnapshotResult, TerminalEndedResult>>(
+-      target,
+-      options,
+-      ({ id: sessionId, historyGap }) =>
+-        this.recorder.request({ type: "snapshot", sessionId, options, historyGap }),
+-      signal,
++          } catch (error) {
++            console.error(`Could not adopt terminal ${id}:`, error);
++          }
++        }),
+     );
+   }
+ 
+-  send(params: Record<string, unknown>): Promise<RpcResult<"sessions.send">> {
+-    const { id: sessionId } = this.recordingForRpc(params);
+-    const timeoutMs = parseTerminalTimeoutMs(params.timeoutMs ?? defaultTerminalOperationTimeoutMs);
+-    const input = parseSessionInput(params.input);
+-    const ifInput = params.ifInput === undefined ? undefined : parseInputPosition(params.ifInput);
+-    const deadline = Date.now() + timeoutMs;
++  private register(id: string, record: TerminalRecord): Managed {
++    let settle!: (result: TerminalEndedResult) => void;
++    const ended = new Promise<TerminalEndedResult>((resolve) => (settle = resolve));
+ 
+-    return this.recorder.request({ type: "session.send", sessionId, input, ifInput, deadline });
+-  }
++    const item: Managed = {
++      session: {
++        id,
++        ...record,
++        state: "running",
++      },
++      socket: sessionFiles(join(this.config.runDir, id)).socket,
++      explicit: false,
++      ended,
++      settle,
++    };
+ 
+-  wait(params: Record<string, unknown>, signal?: AbortSignal): Promise<RpcResult<"sessions.wait">> {
+-    const target = this.observationTarget(params);
+-    const timeoutMs = parseTerminalTimeoutMs(params.timeoutMs ?? defaultTerminalWaitTimeoutMs);
+-    const options = parseScreenWait(params);
+-    const deadline = Date.now() + timeoutMs;
++    this.records.set(id, item);
+ 
+-    return this.observe<Exclude<ScreenWaitResult, TerminalEndedResult>>(
+-      target,
+-      options,
+-      ({ id: sessionId, historyGap }) =>
+-        this.recorder.request({ type: "wait", sessionId, options, historyGap, deadline }),
+-      signal,
+-      deadline,
+-    );
++    return item;
+   }
+ 
+-  resize(params: Record<string, unknown>): Promise<RpcResult<"sessions.resize">> {
+-    const { id: sessionId } = this.recordingForRpc(params);
+-    const timeoutMs = parseTerminalTimeoutMs(params.timeoutMs ?? defaultTerminalOperationTimeoutMs);
+-    const cols = parseTerminalCols(params.cols);
+-    const rows = parseTerminalRows(params.rows);
+-    const deadline = Date.now() + timeoutMs;
+-
+-    return this.recorder.request({ type: "session.resize", sessionId, cols, rows, deadline });
++  list(workspaceId?: string) {
++    return {
++      sessions: [...this.records.values()]
++        .map((item) => item.session)
++        .filter((session) => !workspaceId || session.workspaceId === workspaceId),
++    };
+   }
+ 
+-  channelOpenStatus(target: SessionTarget) {
+-    const item: Managed = this.get(target);
++  private get({ sessionId, workspaceId }: { sessionId: string; workspaceId?: string }): Managed {
++    const item = this.records.get(sessionId);
+ 
+-    if (item.session.state !== "running") {
+-      throw new AppError("busy", "Terminal is still being created");
++    if (!item || (workspaceId && item.session.workspaceId !== workspaceId)) {
++      throw new AppError("not_found", "Terminal session does not exist");
+     }
+ 
+-    return { webStatus: item.session.webStatus };
+-  }
+-
+-  channelStartTarget(id: string) {
+-    const item: Managed = this.get({ sessionId: id });
+-
+-    return {
+-      socket: item.socket,
+-      webStatus: item.session.webStatus,
+-      historyGap: item.session.historyGap,
+-    };
++    return item;
+   }
+ 
+-  private track<T>(promise: Promise<T>) {
+-    this.jobs.add(promise);
+-    void promise.finally(() => this.jobs.delete(promise)).catch(() => {});
+-
+-    return promise;
++  private target(params: Record<string, unknown>): SessionTarget {
++    return { workspaceId: string(params.workspaceId), sessionId: string(params.sessionId) };
+   }
+ 
+   async create(options: CreateSession, signal: AbortSignal): Promise<Session> {
+-    if (this.closing) {
+-      throw new AppError("cancelled", "Agent is stopping");
+-    }
+-
+     await access(this.config.shell, constants.X_OK);
+-    const { item, terminal } = await this.registerCreation(options, signal);
+-
+-    this.events.changed(item.session.workspaceId);
+-    const operation = this.track(this.startCreation(item, terminal));
+-
+-    item.creation = operation;
++    const { item, path, command } = await this.reserve(options, signal);
++    const { id, workspaceId, name, createdAt, historyLines } = item.session;
++    const { socket } = item;
+ 
+-    void operation
+-      .finally(() => {
+-        item.creation = undefined;
+-      })
+-      .catch((error: unknown): void => {
+-        if (signal.aborted) {
+-          console.error(error);
+-        }
+-      });
++    this.events.changed(workspaceId);
+ 
+     try {
+-      return await waitFor(operation, signal);
++      await createTerminal(socket, {
++        workspaceId,
++        name,
++        createdAt,
++        historyLines,
++        sessionId: id,
++        workspacePath: path,
++        shell: this.config.shell,
++        command,
++        cols: agentLimits.terminalInitialCols,
++        rows: agentLimits.terminalInitialRows,
++      });
+     } catch (error) {
+-      if (signal.aborted) {
+-        throw new OperationError(
+-          "cancelled",
+-          "Terminal creation confirmation was interrupted",
+-          "unknown",
+-          { sessionId: item.session.id },
+-        );
++      // new-session either answered or its server can be asked; nobody else can still start it.
++      if (!(await inspectTerminal(socket, this.config.limits.rpcTimeout))) {
++        this.records.delete(id);
++        this.events.changed(workspaceId);
++        await rm(join(this.config.runDir, id), { recursive: true, force: true });
++        throw error;
+       }
+-
+-      throw error;
+     }
++
++    item.session.state = "running";
++
++    await this.record(id);
++
++    return { ...item.session };
+   }
+ 
+-  private registerCreation(
+-    { workspaceId, name, shortcutId, command }: CreateSession,
+-    signal: AbortSignal,
+-  ): Promise<{ item: Managed; terminal: CreateTerminal }> {
++  private reserve({ workspaceId, name, shortcutId, command }: CreateSession, signal: AbortSignal) {
+     return this.metadata.withSessionRegistration((metadata) => {
+       signal.throwIfAborted();
+       if (this.closing) {
+@@ -661,11 +237,7 @@ export class Sessions {
+       let sessionName = name ?? shortcut?.name;
+ 
+       if (sessionName === undefined) {
+-        const occupied = new Set(
+-          [...this.records.values()]
+-            .filter((item) => item.session.workspaceId === workspaceId)
+-            .map((item) => item.session.name),
+-        );
++        const occupied = new Set(this.list(workspaceId).sessions.map((item) => item.name));
+ 
+         sessionName = "Shell";
+         for (let number = 2; occupied.has(sessionName); number++) {
+@@ -673,842 +245,328 @@ export class Sessions {
+         }
+       }
+ 
+-      for (let attempt = 0; attempt < 8; attempt++) {
+-        const id = randomBytes(sessionIdBytes).toString("hex");
+-
+-        if (this.records.has(id) || this.ended.has(id)) {
+-          continue;
+-        }
++      const id = this.newDirectory();
+ 
+-        const { socket } = sessionFiles(join(this.config.runDir, id));
+-
+-        try {
+-          // Directory ownership and registration share the synchronous workspace boundary.
+-          mkdirSync(dirname(socket), { mode: 0o700 });
+-        } catch (error) {
+-          if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+-            continue;
+-          }
+-
+-          throw error;
+-        }
++      const item = this.register(id, {
++        workspaceId,
++        name: sessionName,
++        createdAt: new Date().toISOString(),
++        historyLines: metadata.settings.historyLines,
++      });
+ 
+-        let resolveEnd!: (result: TerminalEndedResult) => void;
+-        const settled = new Promise<TerminalEndedResult>((resolve) => (resolveEnd = resolve));
+-
+-        const item: Managed = {
+-          program: { status: "awaiting-end", settled, resolve: resolveEnd },
+-          paneStartup: { kind: "not-started" },
+-          recordingInterrupted: new AbortController(),
+-          session: {
+-            id,
+-            workspaceId,
+-            name: sessionName,
+-            createdAt: new Date().toISOString(),
+-            historyLines: metadata.settings.historyLines,
+-            state: "starting",
+-            webStatus: "unavailable",
+-            historyGap: false,
+-          },
+-          socket,
+-        };
+-
+-        this.records.set(id, item);
+-
+-        return {
+-          item,
+-          terminal: {
+-            sessionId: id,
+-            workspaceId,
+-            socket,
+-            workspacePath: workspace.path,
+-            shell: this.config.shell,
+-            command: command ?? shortcut?.command,
+-            cols: agentLimits.terminalInitialCols,
+-            rows: agentLimits.terminalInitialRows,
+-            historyLines: item.session.historyLines,
+-          } satisfies CreateTerminal,
+-        };
+-      }
++      item.session.state = "starting";
+ 
+-      throw new AppError("busy", "Could not allocate an unused terminal session ID");
++      return { item, path: workspace.path, command: command ?? shortcut?.command };
+     });
+   }
+ 
+-  private async startCreation(item: Managed, options: CreateTerminal): Promise<Session> {
+-    const { workspaceId } = item.session;
+-
+-    try {
+-      if (process.platform === "win32") {
+-        item.server = await startTerminalServer(options, limits.interactionTimeout);
+-      } else {
+-        await writePendingTerminalConfig(options);
+-      }
+-
+-      if (this.closing) {
+-        throw new AppError("cancelled", "Agent is stopping");
+-      }
+-
+-      const observer: ReplyObserver = {
+-        onSubmitted: (): void => {
+-          advancePaneStartup(item, { kind: "pending" });
+-        },
+-        onReply: (reply: Reply): void => {
+-          this.applyCreationReply(item, reply, "on-time");
+-
+-          // A recording fault can precede the successful creation reply.
+-          if (
+-            reply.outcome === "succeeded" &&
+-            item.program.status === "awaiting-end" &&
+-            item.session.webReason === undefined
+-          ) {
+-            item.session.webStatus = "available";
+-          }
+-        },
+-        onRecorderExit: (): void => this.checkConfigAfterRecorderExit(item),
+-        afterTimeout:
+-          item.program.status === "awaiting-end"
+-            ? {
+-                until: item.program.settled,
+-                onReply: (reply: Reply): void =>
+-                  this.applyCreationReply(item, reply, "after-timeout"),
+-              }
+-            : undefined,
+-      };
+-
+-      if (process.platform === "win32") {
+-        item.createRequest = this.recorder.create(options, observer);
+-        await item.createRequest.result;
+-      } else {
+-        await this.recorder.request<TerminalIdentity>({ type: "create", ...options }, observer);
+-      }
+-
+-      if (item.program.status === "ended") {
+-        return { ...item.session, state: "running" };
+-      }
+-
+-      item.session.state = "running";
+-      this.events.changed(workspaceId);
+-
+-      return { ...item.session };
+-    } catch (error) {
+-      return this.settleCreationFailure(item, error);
+-    }
+-  }
+-
+-  private applyCreationReply(
+-    item: Managed,
+-    reply: Reply,
+-    timing: "on-time" | "after-timeout",
+-  ): void {
+-    const error: KitelineError | undefined =
+-      reply.outcome === "succeeded" ? undefined : reply.error;
+-
+-    const lateReason: string | undefined = timing === "after-timeout" ? error?.message : undefined;
+-
+-    if (error?.code === recorderStartupCheckFailed) {
+-      const rejected: boolean = advancePaneStartup(item, { kind: "rejected", lateReason });
+-
+-      if (rejected && !item.creation) {
+-        void this.track(this.cleanupOrThrow(item, { reason: "startup-failed" })).catch(
+-          console.error,
+-        );
+-      }
+-    } else if (reply.outcome === "failed") {
+-      advancePaneStartup(item, { kind: "not-started", lateReason });
+-    } else {
+-      advancePaneStartup(item, { kind: "possibly-started" });
+-    }
+-  }
+-
+-  private checkConfigAfterRecorderExit(item: Managed): void {
+-    if (item.paneStartup.kind !== "pending") {
+-      return;
+-    }
+-
+-    if (process.platform !== "win32") {
+-      const { pendingConfig, config } = sessionFiles(dirname(item.socket));
++  private newDirectory(): string {
++    for (let attempt = 0; attempt < sessionIdAttempts; attempt++) {
++      const id = randomBytes(sessionIdBytes).toString("hex");
+ 
+       try {
+-        const inspect = (path: string): Stats | undefined =>
+-          lstatSync(path, { throwIfNoEntry: false });
+-
+-        if (inspect(pendingConfig)?.isFile() && !inspect(config) && !inspect(item.socket)) {
+-          advancePaneStartup(item, { kind: "unclaimed-config" });
++        mkdirSync(join(this.config.runDir, id), { mode: 0o700 });
+ 
+-          return;
+-        }
++        return id;
+       } catch (error) {
+-        console.error("Could not check the pending terminal configuration:", error);
++        if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
++          throw error;
++        }
+       }
+     }
+ 
+-    advancePaneStartup(item, { kind: "possibly-started" });
++    throw new AppError("busy", "Could not allocate a terminal session ID");
+   }
+ 
+-  private async settleCreationFailure(item: Managed, error: unknown): Promise<Session> {
+-    const { id } = item.session;
++  /** Start, or restart, the screen model of a live terminal. Nothing is lost when this repeats. */
++  private record(id: string): Promise<void> {
++    const item = this.records.get(id);
+ 
+-    if (item.createRequest && item.paneStartup.kind !== "not-started") {
+-      await item.createRequest.cancel();
++    if (!item || this.closing) {
++      return Promise.resolve();
+     }
+ 
+-    const failure: KitelineError = asError(error);
+-    const evidence: RemovalEvidence = {};
+-
+-    if (item.paneStartup.kind !== "rejected" && !item.cleanup) {
+-      evidence.pane = await this.refreshPaneFacts(item).catch((cause: unknown): undefined => {
+-        failure.message += `; terminal inspection failed: ${asError(cause).message}`;
+-
+-        return undefined;
+-      });
+-    }
++    return (item.recording ??= (async () => {
++      try {
++        await this.recorder.request({
++          type: "open",
++          sessionId: id,
++          socket: item.socket,
++          historyLines: item.session.historyLines,
++        });
+ 
+-    // A late reply can settle startup even when inspection failed.
+-    const startup: PaneStartup = item.paneStartup;
+-
+-    if (startup.kind === "rejected") {
+-      evidence.reason = "startup-failed";
+-    } else if (
+-      startup.kind !== "not-started" &&
+-      !item.cleanup &&
+-      item.program.status === "awaiting-end"
+-    ) {
+-      if (evidence.pane?.kind === "pane" && evidence.pane.alive) {
+-        item.session.state = "running";
+-        if (item.session.webReason === undefined) {
+-          this.recordingFailed(item, failure.message);
+-        } else {
+-          // The fault was already published while the session was still starting.
+-          this.events.changed(item.session.workspaceId);
++        item.fault = undefined;
++      } catch (error) {
++        item.fault = asError(error).message;
++        // A terminal that ended before its recording started has no screen to report.
++        if (!(await inspectTerminal(item.socket).catch(() => item))) {
++          await this.release(item, { reason: "ended", exitCode: null, explicit: false });
+         }
+-
+-        return { ...item.session };
++      } finally {
++        item.recording = undefined;
++        this.events.changed(item.session.workspaceId);
+       }
++    })());
++  }
+ 
+-      if (!evidence.pane || startup.kind === "pending") {
+-        throw OperationError.from(failure, "unknown", { sessionId: id });
+-      }
++  private interrupted(item: Managed, reason: string): void {
++    if (this.closing || item.releasing || !this.records.has(item.session.id)) {
++      return;
+     }
+ 
+-    const cleanup: EndOutcome = await this.startOrJoinCleanup(item, evidence);
+-
+-    throw creationErrorAfterCleanup(item, failure, cleanup);
++    item.fault = reason;
++    void this.record(item.session.id);
+   }
+ 
+-  rename(target: SessionTarget, name: string) {
+-    const item: Managed = this.get(target);
++  async rename(target: SessionTarget, name: string) {
++    const item = this.get(target);
++    const { workspaceId, createdAt, historyLines } = item.session;
+ 
++    await updateTerminalRecord(item.socket, { workspaceId, name, createdAt, historyLines });
+     item.session.name = name;
+-    this.events.changed(item.session.workspaceId);
++    this.events.changed(workspaceId);
+ 
+     return item.session;
+   }
+ 
+   async end(target: { sessionId: string; workspaceId?: string }): Promise<{ ended: true }> {
+-    const item: Managed = this.get(target, "include-ended");
+-
+-    item.ending = true;
+-    item.recordingInterrupted.abort();
+-    try {
+-      await item.creation?.catch(() => {});
+-      await item.recovery;
+-      const outcome: EndOutcome = await this.startOrJoinCleanup(item, { reason: "end" });
++    const item = this.get(target);
+ 
+-      if (outcome.kind === "retained") {
+-        throw OperationError.from(outcome.error, "partial", { ended: true });
+-      }
+-
+-      if ("error" in outcome) {
+-        throw outcome.error;
+-      }
++    item.explicit = true;
++    if (item.fault !== undefined) {
++      await this.release(item, { reason: "ended", exitCode: null, explicit: true });
+ 
+       return { ended: true };
+-    } finally {
+-      item.ending = false;
+-      // After awaiting recovery, only a deferred success can still need publication.
+-      if (item.session.webStatus === "recovering") {
+-        this.finishRecovery(item);
+-      }
+-    }
+-  }
+-
+-  recover(target: SessionTarget): Session {
+-    const item: Managed = this.get(target);
+-    const { id, workspaceId } = item.session;
+-
+-    if (this.closing || item.ending) {
+-      throw new AppError("cancelled", "Terminal is ending");
+     }
+ 
+-    if (item.creation || item.session.state !== "running") {
+-      throw new AppError("busy", "Terminal is still being created");
+-    }
+-
+-    if (item.session.webStatus === "available" || item.recovery) {
+-      return { ...item.session };
++    try {
++      // The recorder drains the last output before it kills the server.
++      await this.recorder.request({ type: "end", sessionId: item.session.id });
++      await item.ended;
++      await item.releasing;
++    } catch {
++      await this.release(item, { reason: "ended", exitCode: null, explicit: true });
+     }
+ 
+-    item.session.webStatus = "recovering";
+-    delete item.session.webReason;
+-    item.recordingInterrupted.abort();
+-    this.events.changed(workspaceId);
+-
+-    item.recovery = this.track(
+-      (async () => {
+-        try {
+-          const facts = await this.refreshPaneFacts(item);
+-
+-          if (facts.kind === "missing" || !facts.alive) {
+-            const outcome: EndOutcome = await this.startOrJoinCleanup(item, { pane: facts });
+-
+-            if (outcome.kind === "unconfirmed") {
+-              this.recordingFailed(item, asError(outcome.error).message);
+-            } else if (outcome.kind === "released" && "error" in outcome) {
+-              console.error(outcome.error);
+-            }
+-
+-            return;
+-          }
+-
+-          await this.recorder.request(
+-            {
+-              type: "recover",
+-              sessionId: id,
+-              ...facts.identity,
+-              cols: facts.cols,
+-              rows: facts.rows,
+-              historyLines: item.session.historyLines,
+-            },
+-            {
+-              onReply: (reply: Reply): void => {
+-                if (reply.outcome === "succeeded") {
+-                  this.finishRecovery(item);
+-                }
+-              },
+-            },
+-          );
+-        } catch (error) {
+-          this.recordingFailed(item, asError(error).message);
+-        } finally {
+-          item.recovery = undefined;
+-        }
+-      })(),
+-    );
+-
+-    return { ...item.session };
++    return { ended: true };
+   }
+ 
+-  private finishRecovery(item: Managed): void {
+-    if (item.program.status === "ended") {
+-      return;
+-    }
+-
+-    // The previous recorder can finish exiting while its replacement starts.
+-    delete item.session.webReason;
+-    if (item.ending) {
+-      item.session.webStatus = "recovering";
+-
+-      return;
+-    }
++  private release(item: Managed, result: TerminalEndedResult): Promise<void> {
++    return (item.releasing ??= (async () => {
++      const { id, workspaceId } = item.session;
+ 
+-    item.session.webStatus = "available";
+-    this.events.changed(item.session.workspaceId);
+-  }
++      const { rpcTimeout } = this.config.limits;
++      const kill = () => killTerminalServer(item.socket, AbortSignal.timeout(rpcTimeout));
+ 
+-  async redraw(target: SessionTarget) {
+-    const session = this.recording(target);
++      try {
++        await kill().catch(async (error: unknown) => {
++          // Asking again also revives a socket whose path was removed.
++          if (await inspectTerminal(item.socket, rpcTimeout).catch(() => Promise.reject(error))) {
++            await kill();
++          }
++        });
++      } catch (error) {
++        item.releasing = undefined;
++        item.explicit = false;
++        throw error;
++      }
+ 
+-    await this.recorder.request({ type: "redraw", sessionId: session.id });
++      this.records.delete(id);
++      this.ended.set(id, { workspaceId, result });
++      if (this.ended.size > retainedEndedSessions) {
++        this.ended.delete(this.ended.keys().next().value!);
++      }
+ 
+-    return { ...session };
++      item.settle(result);
++      this.events.changed(workspaceId);
++      await rm(join(this.config.runDir, id), { recursive: true, force: true });
++    })());
+   }
+ 
+-  private recordingFailed(item: Managed, reason: string): void {
+-    if (item.program.status === "ended") {
+-      return;
+-    }
+-
+-    item.session.historyGap = true;
+-    this.markUnavailable(item, reason);
+-  }
++  private message(message: RecorderMessage): void {
++    if (message.type === "reply" || message.type === "bytes" || message.type === "frame") {
++      this.events.frame(message);
+ 
+-  private markUnavailable(item: Managed, reason: string): void {
+-    if (item.session.webStatus === "unavailable" && item.session.webReason === reason) {
+       return;
+     }
+ 
+-    item.session.webStatus = "unavailable";
+-    item.session.webReason = reason;
+-    item.recordingInterrupted.abort();
+-    this.events.changed(item.session.workspaceId);
+-  }
+-
+-  private message(message: RecorderMessage): void {
+-    if (message.type === "program.status" || message.type === "notice") {
+-      const item = this.records.get(message.sessionId);
++    const item = this.records.get(message.sessionId);
+ 
+-      if (!item) {
+-        return;
+-      }
++    if (item && message.type === "notice") {
++      this.events.notice({
++        type: "terminal.notice",
++        workspaceId: item.session.workspaceId,
++        sessionId: item.session.id,
++        name: item.session.name,
++        notice: message.notice,
++      });
++    } else if (item && message.type === "program.status") {
++      const previous = item.session.programStatus ?? { states: [], records: 0 };
+ 
+-      advancePaneStartup(item, { kind: "possibly-started" });
+-      if (message.type === "notice") {
+-        this.events.notice({
+-          type: "terminal.notice",
+-          workspaceId: item.session.workspaceId,
+-          sessionId: item.session.id,
+-          name: item.session.name,
+-          notice: message.notice,
+-        });
+-      } else if (JSON.stringify(item.session.programStatus) !== JSON.stringify(message.summary)) {
++      if (JSON.stringify(previous) !== JSON.stringify(message.summary)) {
+         item.session.programStatus = message.summary;
+         this.events.changed(item.session.workspaceId);
+       }
+-
+-      return;
+-    }
+-
+-    if (message.type === "fault") {
+-      const item = this.records.get(message.sessionId);
+-
+-      if (item) {
+-        this.recordingFailed(item, message.error.message);
+-      }
+-    } else if (message.type === "ended") {
+-      const item = this.records.get(message.sessionId);
+-
++    } else if (item && message.type === "ended") {
++      void this.release(item, {
++        ...message.result,
++        explicit: item.explicit && message.result.explicit,
++      }).catch(console.error);
++    } else if (message.type === "fault") {
++      this.events.frame(message);
+       if (item) {
+-        void this.track(this.cleanupOrThrow(item, { recorderEnded: message.result })).catch(
+-          (error: unknown) => console.error(error),
+-        );
++        this.interrupted(item, message.error.message);
+       }
+     }
+-
+-    this.events.frame(message);
+   }
+ 
+-  private async refreshPaneFacts(item: Managed): Promise<TerminalFacts> {
+-    if (item.paneStartup.kind === "not-started") {
+-      return { kind: "missing" };
+-    }
+-
+-    const { socket } = item;
+-
+-    try {
+-      const output = await tmux(
+-        socket,
+-        [
+-          "list-panes",
+-          "-a",
+-          "-F",
+-          "#{pane_id} #{window_id} #{pane_dead} #{pane_width} #{pane_height} #{pane_dead_status}",
+-        ],
+-        { deadline: AbortSignal.timeout(this.config.limits.rpcTimeout) },
+-      );
+-
+-      const result = /^(%\d+) (@\d+) (\S+) (\d+) (\d+)(?: ([^\r\n]*))?\s*$/.exec(output);
+-      const state = result && readPaneLife(socket, `${result[3]} ${result[6] ?? ""}`);
+-
+-      if (!result || !state) {
+-        throw new Error("Cannot verify the managed terminal identity");
+-      }
+-
+-      advancePaneStartup(item, { kind: "possibly-started" });
+-
+-      return {
+-        kind: "pane",
+-        identity: { socket, paneId: result[1]!, windowId: result[2]! },
+-        alive: state.alive,
+-        cols: Number(result[4]),
+-        rows: Number(result[5]),
+-        exitCode: state.exitCode,
+-      };
+-    } catch (error) {
+-      if (item.server) {
+-        // An empty Windows server fails list-panes both before launch and after losing its pane.
+-        if (item.server.exited) {
+-          return { kind: "missing" };
+-        }
+-
+-        throw error;
+-      }
+-
+-      const unclaimed: boolean = item.paneStartup.kind === "unclaimed-config";
+-
+-      if (tmuxServerMissing(error, { socketExpected: !unclaimed })) {
+-        if (unclaimed) {
+-          advancePaneStartup(item, { kind: "not-started" });
+-        }
++  // Reads
+ 
+-        return { kind: "missing" };
+-      }
++  private known(params: Record<string, unknown>): void {
++    const target = this.target(params);
+ 
+-      throw error;
++    if (this.ended.get(target.sessionId)?.workspaceId !== target.workspaceId) {
++      this.get(target);
+     }
+   }
+ 
+-  private async checkUnavailable(): Promise<void> {
+-    if (this.closing || this.checking) {
+-      return;
+-    }
+-
+-    this.checking = true;
+-    try {
+-      for (const item of this.records.values()) {
+-        if (
+-          item.session.webStatus !== "unavailable" ||
+-          item.creation ||
+-          item.cleanup ||
+-          item.recovery ||
+-          item.ending
+-        ) {
+-          continue;
+-        }
+-
+-        const facts: TerminalFacts | undefined = await this.refreshPaneFacts(item).catch(
+-          (): undefined => undefined,
+-        );
+-
+-        if (!facts || item.paneStartup.kind === "pending") {
+-          continue;
+-        }
++  /** Wait for the recording, and restart it if its last attempt failed. */
++  async recorded(target: SessionTarget): Promise<Session> {
++    const item = this.get(target);
+ 
+-        if (facts.kind === "missing" || !facts.alive) {
+-          await this.cleanupOrThrow(item, { pane: facts }).catch(console.error);
+-        } else if (item.session.state === "starting" && item.paneStartup.kind !== "rejected") {
+-          item.session.state = "running";
+-          this.events.changed(item.session.workspaceId);
+-        }
+-      }
+-    } finally {
+-      this.checking = false;
++    await (item.fault === undefined ? item.recording : this.record(item.session.id));
++    if (item.fault !== undefined || item.releasing) {
++      throw new AppError("recording_unavailable", item.fault ?? "Terminal is ending");
+     }
+-  }
+-
+-  private async cleanupOrThrow(item: Managed, evidence: RemovalEvidence): Promise<void> {
+-    const outcome: EndOutcome = await this.startOrJoinCleanup(item, evidence);
+ 
+-    if ("error" in outcome) {
+-      throw outcome.error;
+-    }
++    return item.session;
+   }
+ 
+-  private startOrJoinCleanup(item: Managed, evidence: RemovalEvidence): Promise<EndOutcome> {
+-    if (evidence.recorderEnded) {
+-      advancePaneStartup(item, { kind: "possibly-started" });
+-      this.settleEnd(item, evidence.recorderEnded);
+-    }
++  private async observe<T extends Exclude<SnapshotResult | ScreenWaitResult, TerminalEndedResult>>(
++    params: Record<string, unknown>,
++    options: ScreenOptions,
++    read: (sessionId: string) => Promise<T | { reason: "ended" }>,
++    signal?: AbortSignal,
++  ): Promise<T | TerminalEndedResult> {
++    const { workspaceId, sessionId } = this.target(params);
++    const retained = this.ended.get(sessionId);
+ 
+-    if (item.cleanup) {
+-      return item.cleanup.outcome;
++    if (retained?.workspaceId === workspaceId) {
++      return projectEnded(retained.result, options);
+     }
+ 
+-    const confirmationFailed: AbortController = new AbortController();
++    const item = this.get({ workspaceId, sessionId });
+ 
+-    item.recordingInterrupted.abort();
++    await item.recording;
+ 
+-    const outcome: Promise<EndOutcome> = this.stopAndRelease(
+-      item,
+-      evidence,
+-      confirmationFailed,
+-    ).then((result: EndOutcome): EndOutcome => {
+-      // An end waiting on creation or recovery still needs the directory error after release.
+-      if (result.kind !== "released") {
+-        item.cleanup = undefined;
+-      }
+-
+-      return result;
++    const interrupted = new Promise<never>((_resolve, reject) => {
++      signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
+     });
+ 
+-    item.cleanup = { confirmationFailed: confirmationFailed.signal, outcome };
+-
+-    return outcome;
+-  }
+-
+-  private async stopAndRelease(
+-    item: Managed,
+-    { reason, pane }: RemovalEvidence,
+-    confirmationFailed: AbortController,
+-  ): Promise<EndOutcome> {
+-    let termination: TerminalTermination | undefined;
+-
+-    const stopProgram = (): TerminalTermination =>
+-      (termination ??= this.stopTerminal(item, reason, pane));
+-
+-    try {
+-      const mayHaveRecording: boolean =
+-        item.paneStartup.kind !== "not-started" && reason !== "startup-failed";
+-
+-      if (item.program.status === "awaiting-end" && mayHaveRecording) {
+-        const terminateOnTimeout: (() => Promise<void>) | undefined =
+-          process.platform === "win32" && reason === "end"
+-            ? async (): Promise<void> => {
+-                await stopProgram().confirmed;
+-              }
+-            : undefined;
+-
+-        try {
+-          await this.recorder.endSession(item.session.id, {
+-            terminateProgram: terminateOnTimeout,
+-          });
+-        } catch (error) {
+-          if (item.program.status === "awaiting-end") {
+-            throw error;
+-          }
+-        }
+-      }
+-
+-      // The recorder can exit while endSession waits. An unclaimed config still needs a probe.
+-      if (item.paneStartup.kind === "unclaimed-config") {
+-        await this.refreshPaneFacts(item);
+-      }
+-
+-      if (item.paneStartup.kind === "not-started") {
+-        confirmationFailed.abort(missingSession());
+-        if (item.server) {
+-          await item.server.job.stop();
+-          await item.server.drained;
+-        }
+-      } else {
+-        const stopping: TerminalTermination = stopProgram();
+-        const stopped: TerminationEvidence = await stopping.confirmed;
+-
+-        this.settleEnd(item, {
+-          reason: "ended",
+-          exitCode: stopped.exitCode,
+-          explicit: reason === "end" && stopped.explicit,
+-        });
+-
+-        await stopping.closed;
+-      }
+-    } catch (error) {
+-      if (item.program.status === "awaiting-end") {
+-        confirmationFailed.abort(error);
+-
+-        return { kind: "unconfirmed", error };
+-      }
+-
+-      const failure: KitelineError = asError(error);
+-      const message: string = `The terminal program ended but tmux cleanup failed: ${failure.message}`;
+-
+-      this.markUnavailable(item, message);
+-
+-      return { kind: "retained", error: new AppError(failure.code, message, failure.details) };
+-    }
+-
+-    this.records.delete(item.session.id);
+-
+-    if (item.program.status === "ended") {
+-      this.ended.set(item.session.id, {
+-        workspaceId: item.session.workspaceId,
+-        result: item.program.result,
+-      });
+-
+-      if (this.ended.size > retainedEndedSessions) {
+-        const oldestSessionId: string | undefined = this.ended.keys().next().value;
+-
+-        if (oldestSessionId !== undefined) {
+-          this.ended.delete(oldestSessionId);
++    const observed = await Promise.race([
++      read(sessionId).catch((error: unknown) => {
++        if (item.releasing) {
++          return item.ended;
+         }
+-      }
+-    }
+-
+-    this.events.changed(item.session.workspaceId);
+-    const removal: Promise<void> = rm(dirname(item.socket), { recursive: true, force: true });
+-
+-    this.directoryRemovals.add(removal);
+-    try {
+-      await removal;
+-    } catch (error) {
+-      return { kind: "released", error };
+-    } finally {
+-      this.directoryRemovals.delete(removal);
+-    }
+-
+-    return { kind: "released" };
+-  }
+ 
+-  private async probeServerWithClientExitGrace(item: Managed): Promise<TerminalFacts> {
+-    try {
+-      return await this.refreshPaneFacts(item);
+-    } catch (error) {
+-      if (!(error instanceof AppError) || error.code !== "command_failed") {
+         throw error;
+-      }
+-
+-      // During shutdown tmux refuses new clients while waiting for attached clients to exit.
+-      await delay(tmuxClientExitGraceMs);
++      }),
++      item.ended,
++      interrupted,
++    ]);
+ 
+-      return this.refreshPaneFacts(item);
+-    }
++    return observed.reason === "ended"
++      ? projectEnded(await Promise.race([item.ended, interrupted]), options)
++      : (observed as T);
+   }
+ 
+-  private async recheckFailedTermination(
+-    item: Managed,
+-    terminationError: unknown,
+-    confirm: (result: TerminationEvidence) => void,
+-  ): Promise<void> {
+-    let facts: TerminalFacts;
+-
+-    try {
+-      facts = await this.probeServerWithClientExitGrace(item);
+-    } catch (probeError) {
+-      // An interrupted kill-server may still execute after the client has exited.
+-      if (terminationError instanceof OperationError && terminationError.outcome === "unknown") {
+-        throw terminationError;
+-      }
+-
+-      throw probeError;
+-    }
+-
+-    if (facts.kind === "missing") {
+-      confirm({ exitCode: null, explicit: false });
+-
+-      return;
+-    }
+-
+-    // A dead pane proves the program exited, but the responding server still owns the socket.
+-    if (!facts.alive) {
+-      confirm({ exitCode: facts.exitCode, explicit: false });
+-    }
+-
+-    throw terminationError;
+-  }
++  snapshot(
++    params: Record<string, unknown>,
++    signal?: AbortSignal,
++  ): Promise<RpcResult<"sessions.snapshot">> {
++    this.known(params);
++    const options = parseScreenOptions(params);
+ 
+-  private stopTerminal(
+-    item: Managed,
+-    reason: RemovalEvidence["reason"],
+-    observedPane?: TerminalFacts,
+-  ): TerminalTermination {
+-    let confirm!: (result: TerminationEvidence) => void;
+-    let fail!: (error: unknown) => void;
+-
+-    const confirmed: Promise<TerminationEvidence> = new Promise(
+-      (resolve: typeof confirm, reject: typeof fail): void => {
+-        confirm = resolve;
+-        fail = reject;
+-      },
++    return this.observe<Exclude<SnapshotResult, TerminalEndedResult>>(
++      params,
++      options,
++      (sessionId) => this.recorder.request({ type: "snapshot", sessionId, options }),
++      signal,
+     );
++  }
+ 
+-    const server: Managed["server"] = item.server;
+-
+-    if (!server && observedPane?.kind === "pane" && !observedPane.alive) {
+-      confirm({ exitCode: observedPane.exitCode, explicit: false });
+-    }
++  wait(params: Record<string, unknown>, signal?: AbortSignal): Promise<RpcResult<"sessions.wait">> {
++    this.known(params);
++    const timeoutMs = parseTerminalTimeoutMs(params.timeoutMs ?? defaultTerminalWaitTimeoutMs);
++    const options = parseScreenWait(params);
++    const deadline = Date.now() + timeoutMs;
+ 
+-    const closed: Promise<void> = (async (): Promise<void> => {
+-      try {
+-        const result: TerminationEvidence = await killTerminalServer(
+-          item.socket,
+-          AbortSignal.timeout(this.config.limits.rpcTimeout),
+-        );
++    return this.observe<Exclude<ScreenWaitResult, TerminalEndedResult>>(
++      params,
++      options,
++      (sessionId) => this.recorder.request({ type: "wait", sessionId, options, deadline }),
++      signal,
++    );
++  }
+ 
+-        confirm(result);
+-      } catch (error) {
+-        if (!server) {
+-          return this.recheckFailedTermination(item, error, confirm);
+-        }
++  // Writes
+ 
+-        let facts: TerminalFacts | undefined = observedPane;
++  async send(params: Record<string, unknown>): Promise<RpcResult<"sessions.send">> {
++    const { id: sessionId } = await this.recorded(this.target(params));
++    const timeoutMs = parseTerminalTimeoutMs(params.timeoutMs ?? defaultTerminalOperationTimeoutMs);
+ 
+-        if (reason === "end" && item.program.status === "awaiting-end") {
+-          try {
+-            facts = await this.refreshPaneFacts(item);
+-          } catch (inspectionError) {
+-            console.error(
+-              "Could not determine the terminal state before ending it:",
+-              inspectionError,
+-            );
+-          }
+-        }
++    return this.recorder.request({
++      type: "session.send",
++      sessionId,
++      input: parseSessionInput(params.input),
++      ifInput: params.ifInput === undefined ? undefined : parseInputPosition(params.ifInput),
++      deadline: Date.now() + timeoutMs,
++    });
++  }
+ 
+-        if (facts?.kind !== "pane" || facts.alive) {
+-          // Without a verified dead pane, stopping the Job is the termination proof.
+-          await server.job.stop();
+-        }
++  async resize(params: Record<string, unknown>): Promise<RpcResult<"sessions.resize">> {
++    const { id: sessionId } = await this.recorded(this.target(params));
++    const timeoutMs = parseTerminalTimeoutMs(params.timeoutMs ?? defaultTerminalOperationTimeoutMs);
+ 
+-        if (facts?.kind === "pane") {
+-          confirm({ exitCode: facts.exitCode, explicit: facts.alive });
+-        } else {
+-          confirm({ exitCode: null, explicit: false });
+-        }
+-      } finally {
+-        if (server) {
+-          await server.job.stop();
+-          await server.drained;
+-        }
+-      }
++    return this.recorder.request({
++      type: "session.resize",
++      sessionId,
++      cols: parseTerminalCols(params.cols),
++      rows: parseTerminalRows(params.rows),
++      deadline: Date.now() + timeoutMs,
++    });
++  }
+ 
+-      if (process.platform !== "win32") {
+-        const facts: TerminalFacts = await this.probeServerWithClientExitGrace(item);
++  async redraw(target: SessionTarget) {
++    const session = await this.recorded(target);
+ 
+-        if (facts.kind !== "missing") {
+-          throw new AppError("command_failed", "tmux server is still running after kill-server");
+-        }
+-      }
+-    })();
++    await this.recorder.request({ type: "redraw", sessionId: session.id });
+ 
+-    void closed.catch(fail);
++    return { ...session };
++  }
+ 
+-    return { confirmed, closed };
++  channelStartTarget(id: string) {
++    return { socket: this.get({ sessionId: id }).socket };
+   }
+ 
++  /** Stop observing. The terminals keep running and the next agent adopts them. */
+   async close(): Promise<void> {
+     this.closing = true;
++    await this.recorder.close();
++    await Promise.allSettled([...this.records.values()].map((item) => item.releasing));
++  }
++}
+ 
+-    // A session leaves the registry before its directory removal settles.
+-    const registrations: Managed[] = [...this.records.values()];
+-    const pendingRemovals: Promise<void>[] = [...this.directoryRemovals];
+-
+-    for (const item of registrations) {
+-      item.recordingInterrupted.abort();
+-    }
+-
+-    clearInterval(this.lifeTimer);
+-    if (process.platform === "win32") {
+-      await Promise.all(
+-        registrations.map((item: Managed): Promise<void> | undefined =>
+-          item.createRequest?.cancel(),
+-        ),
+-      );
+-
+-      const starting: Promise<Session | void>[] = [];
+-
+-      for (const item of registrations) {
+-        if (item.creation) {
+-          starting.push(item.creation);
+-        }
+-
+-        if (item.recovery) {
+-          starting.push(item.recovery);
+-        }
+-      }
+-
+-      await Promise.allSettled(starting);
+-      await Promise.all([this.recorder.close(), Promise.allSettled([...this.jobs])]);
+-    } else {
+-      await Promise.allSettled([...this.jobs]);
+-      await this.recorder.close();
+-    }
+-
+-    const results: PromiseSettledResult<void>[] = await Promise.allSettled([
+-      ...pendingRemovals,
+-      ...registrations.map(
+-        (item: Managed): Promise<void> => this.cleanupOrThrow(item, { reason: "end" }),
+-      ),
+-    ]);
+-
+-    const errors: unknown[] = [];
+-
+-    for (const result of results) {
+-      if (result.status === "rejected") {
+-        errors.push(result.reason);
+-      }
+-    }
+-
+-    if (errors.length) {
+-      throw new AggregateError(errors, "Some terminals could not be ended");
+-    }
++function projectEnded(result: TerminalEndedResult, options: ScreenOptions): TerminalEndedResult {
++  if (options.attrs || !result.snapshot) {
++    return result;
+   }
++
++  return {
++    ...result,
++    snapshot: {
++      ...result.snapshot,
++      screen: result.snapshot.screen.map(({ text, wrapped }) => ({ text, wrapped })),
++    },
++  };
+ }
+diff --git a/packages/agent/src/terminal/tty.ts b/packages/agent/src/terminal/tty.ts
+index 0d4fe87..9e5d600 100644
+--- a/packages/agent/src/terminal/tty.ts
++++ b/packages/agent/src/terminal/tty.ts
+@@ -7,6 +7,7 @@ import {
+   msysPath,
+   ptyBridgeBinary,
+   tmuxAttachArgs,
++  terminalBinary,
+   tmuxBinary,
+   tmuxEnvironment,
+ } from "@kiteline/shared/terminal/node";
+@@ -40,7 +41,7 @@ export class TtyBridge {
+       String(options.rows),
+       String(limits.dataChunkBytes),
+       String(limits.terminalPendingBytes),
+-      process.platform === "win32" ? msysPath(tmuxBinary) : tmuxBinary,
++      process.platform === "win32" ? msysPath(tmuxBinary) : terminalBinary(socket),
+       ...tmuxAttachArgs(socket),
+     ];
+ 
+diff --git a/packages/agent/test/terminal-adoption.test.ts b/packages/agent/test/terminal-adoption.test.ts
+new file mode 100644
+index 0000000..8c001fb
+--- /dev/null
++++ b/packages/agent/test/terminal-adoption.test.ts
+@@ -0,0 +1,216 @@
++import { afterEach, expect, test } from "vitest";
++import { execFile } from "node:child_process";
++import { mkdir, rename, readdir } from "node:fs/promises";
++import { join } from "node:path";
++import { promisify } from "node:util";
++import type { Workspace } from "@kiteline/shared/protocol";
++import { sessionFiles, tmux } from "@kiteline/shared/terminal/node";
++import { Agent } from "../src/agent.js";
++import { testConfig } from "./support/config.js";
++import {
++  removeTerminalDirectory,
++  terminalDirectory,
++} from "../../terminal-recorder/test/support/terminal.js";
++
++const cleanups: (() => Promise<unknown>)[] = [];
++const signal = new AbortController().signal;
++const poll = { timeout: 5000, interval: 20 };
++
++afterEach(async () => {
++  for (const cleanup of cleanups.splice(0).reverse()) {
++    await cleanup();
++  }
++});
++
++async function fixture(rpcTimeout?: number) {
++  const root = await terminalDirectory();
++
++  cleanups.push(() => removeTerminalDirectory(root));
++  const config = { ...testConfig(root), shell: "/bin/bash" };
++
++  if (rpcTimeout) {
++    config.limits.rpcTimeout = rpcTimeout;
++  }
++
++  await mkdir(config.runDir, { recursive: true, mode: 0o700 });
++  let agent = new Agent(config);
++
++  await agent.initialize();
++  const workspace = (await agent.dispatch(
++    "workspaces.add",
++    { absolutePath: root },
++    signal,
++  )) as Workspace;
++
++  cleanups.push(async () => {
++    for (const { id } of agent.sessions.list().sessions) {
++      await agent.sessions.end({ sessionId: id }).catch(() => {});
++    }
++
++    await agent.close();
++  });
++
++  const create = (command?: string, name?: string) =>
++    agent.sessions.create({ workspaceId: workspace.id, command, name }, signal);
++
++  const target = (sessionId: string) => ({ workspaceId: workspace.id, sessionId });
++
++  const text = async (id: string) => {
++    const result = await agent.sessions.snapshot(target(id));
++
++    return result.screen!.map((line) => line.text).join("\n");
++  };
++
++  return {
++    root,
++    create,
++    target,
++    text,
++    socket: (id: string) => sessionFiles(join(config.runDir, id)).socket,
++    pid: async (id: string) =>
++      tmux(sessionFiles(join(config.runDir, id)).socket, ["display-message", "-p", "#{pane_pid}"]),
++    get agent() {
++      return agent;
++    },
++    async restart(kill = false) {
++      if (kill) {
++        // A crashed agent takes its recorder with it, and nothing runs its close path.
++        process.kill(agent.sessions.recorder.pid!, "SIGKILL");
++      } else {
++        await agent.close();
++      }
++
++      agent = new Agent(config);
++      await agent.initialize();
++    },
++  };
++}
++
++test.each([false, true])(
++  "a new agent adopts every running terminal (crash=%s)",
++  async (crash) => {
++    const kiteline = await fixture();
++    const quiet = await kiteline.create("printf 'one\\ntwo\\n'; exec cat", "quiet");
++
++    const busy = await kiteline.create(
++      "i=0; while :; do i=$((i+1)); echo tick $i; sleep 0.01; done",
++      "busy",
++    );
++
++    await expect.poll(() => kiteline.text(quiet.id), poll).toContain("two");
++    await kiteline.agent.sessions.rename(kiteline.target(quiet.id), "renamed");
++    const pids = [await kiteline.pid(quiet.id), await kiteline.pid(busy.id)];
++
++    await kiteline.restart(crash);
++    expect([await kiteline.pid(quiet.id), await kiteline.pid(busy.id)]).toEqual(pids);
++
++    const sessions = kiteline.agent.sessions.list().sessions;
++
++    expect(sessions.map(({ name, state }) => [name, state]).sort()).toEqual([
++      ["busy", "running"],
++      ["renamed", "running"],
++    ]);
++
++    expect(sessions.find(({ id }) => id === quiet.id)).toMatchObject({
++      createdAt: quiet.createdAt,
++      historyLines: quiet.historyLines,
++    });
++
++    await expect.poll(() => kiteline.text(quiet.id).catch(() => ""), poll).toContain("one\ntwo");
++    const before = await kiteline.text(busy.id).catch(() => "");
++
++    await expect
++      .poll(async () => (await kiteline.text(busy.id).catch(() => "")) !== before, poll)
++      .toBe(true);
++  },
++  20000,
++);
++
++test("output across the capture boundary is neither lost nor repeated", async () => {
++  const kiteline = await fixture();
++
++  const { id } = await kiteline.create(
++    "for i in $(seq 1 9000); do echo line-$i; [ $((i % 40)) = 0 ] && sleep 0.01; done; exec cat",
++  );
++
++  await new Promise((resolve) => setTimeout(resolve, 200));
++  for (let round = 0; round < 4; round++) {
++    const recorder = kiteline.agent.sessions.recorder.pid!;
++
++    process.kill(recorder, "SIGKILL");
++
++    await expect
++      .poll(
++        () =>
++          kiteline.agent.sessions.recorder.pid !== recorder &&
++          kiteline.agent.sessions.list().sessions[0]!.webStatus,
++        poll,
++      )
++      .toBe("available");
++  }
++
++  await expect.poll(() => kiteline.text(id).catch(() => ""), poll).toContain("line-9000");
++  const result = await kiteline.agent.sessions.snapshot({ ...kiteline.target(id), tail: 3000 });
++
++  const lines = [...result.tail!.lines, ...result.screen!]
++    .map((line) => line.text)
++    .filter((line) => line.startsWith("line-"));
++
++  const numbers = lines.map((line) => Number(line.slice(5)));
++
++  expect(numbers.length).toBeGreaterThan(2000);
++  expect(numbers).toEqual(numbers.map((_, index) => numbers[0]! + index));
++}, 20000);
++
++test("a removed socket path does not lose the terminal", async () => {
++  const kiteline = await fixture();
++  const { id } = await kiteline.create("exec cat");
++  const pid = await kiteline.pid(id);
++
++  await rename(kiteline.socket(id), kiteline.socket(id) + ".gone");
++  await kiteline.restart();
++  expect(await kiteline.pid(id)).toBe(pid);
++  expect(kiteline.agent.sessions.list().sessions.map((session) => session.id)).toEqual([id]);
++}, 15000);
++
++test("a frozen tmux server keeps its session and end reports the timeout", async () => {
++  const kiteline = await fixture(300);
++  const { id } = await kiteline.create("exec cat");
++  const server = Number(await tmux(kiteline.socket(id), ["display-message", "-p", "#{pid}"]));
++
++  process.kill(server, "SIGSTOP");
++  try {
++    process.kill(kiteline.agent.sessions.recorder.pid!, "SIGKILL");
++
++    await expect
++      .poll(() => kiteline.agent.sessions.list().sessions[0]!.webStatus, poll)
++      .not.toBe("available");
++
++    await expect(kiteline.agent.sessions.end({ sessionId: id })).rejects.toThrow();
++    expect(kiteline.agent.sessions.list().sessions).toHaveLength(1);
++  } finally {
++    process.kill(server, "SIGCONT");
++  }
++
++  await kiteline.agent.sessions.end({ sessionId: id });
++  expect(kiteline.agent.sessions.list().sessions).toEqual([]);
++}, 30000);
++
++test("a terminal that ended while no agent ran is gone, and its directory is removed", async () => {
++  const kiteline = await fixture();
++  const kept = await kiteline.create("exec cat");
++  const ended = await kiteline.create("exec cat");
++  const pid = Number(await kiteline.pid(ended.id));
++
++  await kiteline.agent.close();
++  process.kill(pid, "SIGKILL");
++  await promisify(execFile)("sleep", ["0.2"]);
++  await kiteline.restart();
++
++  await expect
++    .poll(() => kiteline.agent.sessions.list().sessions.map(({ id }) => id), poll)
++    .toEqual([kept.id]);
++
++  expect(await readdir(join(kiteline.root, "run"))).toContain(kept.id);
++  await expect.poll(() => readdir(join(kiteline.root, "run")), poll).not.toContain(ended.id);
++}, 15000);
+diff --git a/packages/shared/src/node/cli/guide.ts b/packages/shared/src/node/cli/guide.ts
+index 43fa5f3..7a6264d 100644
+--- a/packages/shared/src/node/cli/guide.ts
++++ b/packages/shared/src/node/cli/guide.ts
+@@ -18,7 +18,7 @@ this device, including yours. Do not end your own coordinating session as cleanu
+ Use kiteline-agent on the device; use kiteline with a Web-issued credential remotely.
+ Run COMMAND --help before using a command. The local and remote commands share names.
+ Local workspace add/remove and schedule operate only on the local device. Remote
+-resize/recover/attach/files require kiteline. Run targets to find IDs and workspace
++resize/attach/files require kiteline. Run targets to find IDs and workspace
+ list, terminal list and shortcuts list to inspect available targets and programs.
+ The remote entry requires a device; use full IDs from targets. Local session reads
+ can default to KITELINE_WORKSPACE_ID and KITELINE_SESSION_ID. Send/end always need
+diff --git a/packages/shared/src/node/cli/options.ts b/packages/shared/src/node/cli/options.ts
+index be4cf6b..d908a20 100644
+--- a/packages/shared/src/node/cli/options.ts
++++ b/packages/shared/src/node/cli/options.ts
+@@ -495,8 +495,7 @@ Ended results contain only the retained final screen; --tail does not add histor
+     description: "Read the screen and reported program status",
+ 
+     syntax: `terminal snapshot [--tail N] [--attrs]`,
+-    details: `${observationHelp}${observationBoundaries}If snapshot reports recording_unavailable, use remote kiteline terminal recover to restore screen recording.
+-`,
++    details: `${observationHelp}${observationBoundaries}`,
+     parameters: (raw) => ({ params: parseScreen(raw) }),
+   }),
+   defineCommand("terminal send", {
+@@ -507,7 +506,7 @@ Ended results contain only the retained final screen; --tail does not add histor
+     description: "Send explicitly targeted input",
+ 
+     syntax: `terminal send (--text TEXT | --paste TEXT) [--enter] [--if-input EPOCH:INPUTSEQ] [--timeout-ms N]\nterminal send --key KEY [--if-input EPOCH:INPUTSEQ] [--timeout-ms N]`,
+-    details: `Keys: ${terminalKeys.join(", ")}. --key cannot use --enter.\n--text sends literal text; the word Enter is not a key. --paste uses terminal paste\nmode. --enter appends Enter after the text or paste. No stdin is read.\n--if-input comes from snapshot.input for the same session (EPOCH:INPUTSEQ).\nIt compares input accepted by this recorder, including Web input; conflict\nmeans no input accepted. Reobserve before choosing a new condition. Acceptance\ndoes not mean echo, exclusivity or command completion. Local tmux and remote attach input is uncounted.\nTimeout: 1..${maxTerminalTimeoutMs}ms, default ${defaultTerminalOperationTimeoutMs}ms. unknown may have sent input; observe before\ndeciding to repeat. No automatic resend or waiting. before is EPOCH:SEQ for wait,\nrecording_unavailable requires remote kiteline terminal recover.\n`,
++    details: `Keys: ${terminalKeys.join(", ")}. --key cannot use --enter.\n--text sends literal text; the word Enter is not a key. --paste uses terminal paste\nmode. --enter appends Enter after the text or paste. No stdin is read.\n--if-input comes from snapshot.input for the same session (EPOCH:INPUTSEQ).\nIt compares input accepted by this recorder, including Web input; conflict\nmeans no input accepted. Reobserve before choosing a new condition. Acceptance\ndoes not mean echo, exclusivity or command completion. Local tmux and remote attach input is uncounted.\nTimeout: 1..${maxTerminalTimeoutMs}ms, default ${defaultTerminalOperationTimeoutMs}ms. unknown may have sent input; observe before\ndeciding to repeat. No automatic resend or waiting. before is EPOCH:SEQ for wait,\n`,
+     parameters: (raw) => ({ params: parseSend(raw) }),
+   }),
+   defineCommand("terminal wait", {
+@@ -528,8 +527,6 @@ continues waiting, then reports the error if recording is still unavailable at t
+ On timeout, reason=timeout includes the current screen and status. Without a reply,
+ wait fails with error code timeout. An offline device fails immediately.
+ Timeouts and observation failures print a verification command to continue waiting.
+-Explicit quiet/change/state/contains waits report recording_unavailable immediately;
+-remote kiteline terminal recover restores recording for those screen observations.
+ quiet defaults to ${defaultTerminalQuietMs}ms within a total ${defaultTerminalWaitTimeoutMs}ms; quiet: 1..${maxTerminalQuietMs}ms,
+ timeout: 1..${maxTerminalTimeoutMs}ms. Timeout may be shorter than quiet.
+ Output/resize activity resets quiet, even for identical text. change requires
+@@ -566,17 +563,6 @@ State/contains cannot use --mode or --quiet-ms; contains rejects --after.
+     details: `Explicitly resize the same shared terminal.\ncols: 1..${limits.terminalMaxCols}; rows: 1..${limits.terminalMaxRows}. Timeout: 1..${maxTerminalTimeoutMs}ms, default ${defaultTerminalOperationTimeoutMs}ms.\nunknown requires observing the terminal before deciding to repeat.\n`,
+     parameters: (raw) => ({ params: parseResize(raw) }),
+   }),
+-  defineCommand("terminal recover", {
+-    route: "terminal",
+-    transports: remote,
+-    target: sessionTarget,
+-    options: [],
+-    description: "Request recorder recovery",
+-
+-    syntax: `terminal recover`,
+-    details: `Request recorder recovery and show actual Session/webStatus. Acceptance does not\nconfirm availability; use terminal list/snapshot afterward. Recovery can reset\nepoch and report a history gap. Input is not resent; there is no automatic polling.\n`,
+-    parameters: emptyParameters,
+-  }),
+   defineCommand("files download", {
+     route: "files",
+     transports: remote,
+diff --git a/packages/shared/src/node/cli/output.ts b/packages/shared/src/node/cli/output.ts
+index 301e813..1db8662 100644
+--- a/packages/shared/src/node/cli/output.ts
++++ b/packages/shared/src/node/cli/output.ts
+@@ -196,17 +196,8 @@ export function sessionLines(sessions: Session[]): string {
+         session.workspaceId,
+         session.name,
+         session.state,
+-        session.webStatus,
+       ];
+ 
+-      if (session.historyGap) {
+-        fields.push("historyGap");
+-      }
+-
+-      if (session.webReason) {
+-        fields.push(session.webReason);
+-      }
+-
+       const status = session.programStatus?.records
+         ? JSON.stringify(session.programStatus)
+         : "no status reported";
+@@ -330,7 +321,6 @@ export function writeScreenResult(
+       `dims=${snapshot.cols}x${snapshot.rows}`,
+       `cursor=${snapshot.cursor.x},${snapshot.cursor.y} visible=${snapshot.cursor.visible}`,
+       `active=${snapshot.active}`,
+-      `historyGap=${snapshot.historyGap}`,
+       `synchronizedOutput=${snapshot.synchronizedOutput}`,
+       `screen=${snapshot.screen.length} printed=${Math.max(0, lines.length - tailCount)}`,
+     );
+diff --git a/packages/shared/src/node/cli/terminal.ts b/packages/shared/src/node/cli/terminal.ts
+index f684d15..d00b21e 100644
+--- a/packages/shared/src/node/cli/terminal.ts
++++ b/packages/shared/src/node/cli/terminal.ts
+@@ -28,8 +28,7 @@ type TerminalMethod =
+   | "sessions.snapshot"
+   | "sessions.send"
+   | "sessions.wait"
+-  | "sessions.resize"
+-  | "sessions.recover";
++  | "sessions.resize";
+ 
+ type TerminalArguments = Extract<
+   RpcArguments,
+@@ -161,16 +160,6 @@ export async function executeTerminalCommand(
+ 
+         return writeResult(reply, `Shared terminal resized to ${reply.cols}x${reply.rows}.`, plan);
+       }
+-
+-      case "terminal recover": {
+-        const reply = await access.request(selected, "sessions.recover", target);
+-
+-        return writeResult(
+-          reply,
+-          `${sessionLines([reply])}\nUse terminal list or snapshot to observe recovery.`,
+-          plan,
+-        );
+-      }
+     }
+   } catch (error) {
+     return reportFailure(error, {
+diff --git a/packages/shared/src/protocol/index.ts b/packages/shared/src/protocol/index.ts
+index f0f5bd5..8e53a29 100644
+--- a/packages/shared/src/protocol/index.ts
++++ b/packages/shared/src/protocol/index.ts
+@@ -65,9 +65,6 @@ export interface Session {
+   createdAt: string;
+   historyLines: number;
+   state: "starting" | "running";
+-  webStatus: "available" | "recovering" | "unavailable";
+-  historyGap: boolean;
+-  webReason?: string;
+   programStatus?: import("./program-status.js").ProgramStatusSummary;
+ }
+ export interface TerminalMeta {
+diff --git a/packages/shared/src/protocol/ipc.ts b/packages/shared/src/protocol/ipc.ts
+index b305c1c..3f7acc5 100644
+--- a/packages/shared/src/protocol/ipc.ts
++++ b/packages/shared/src/protocol/ipc.ts
+@@ -6,19 +6,6 @@ import type {
+ } from "./terminal-observation.js";
+ import type { KitelineError, Reply, TerminalNotice, Metadata } from "./index.js";
+ import type { ProgramStatusSummary } from "./program-status.js";
+-import { peerErrorCode } from "./validation.js";
+-
+-export const recorderStartupCheckFailed = peerErrorCode("recorder_startup_check_failed");
+-
+-const recorderShutdownMs: number = 25_000;
+-const agentKillGraceMs: number = 5_000;
+-
+-export const recorderShutdown = {
+-  totalMs: recorderShutdownMs,
+-  controlCloseMs: 5_000,
+-  outputDrainMs: 5_000,
+-  agentForceKillMs: recorderShutdownMs + agentKillGraceMs,
+-};
+ 
+ export interface LocalMetadata {
+   device: { id: string };
+@@ -29,14 +16,12 @@ export interface RecorderConfig {
+   terminalInputBytes: number;
+ }
+ export interface TerminalIdentity {
+-  socket: string;
+   paneId: string;
+   windowId: string;
+ }
+ export interface CreateTerminal {
+   sessionId: string;
+   workspaceId: string;
+-  socket: string;
+   workspacePath: string;
+   shell: string;
+   command?: string;
+@@ -44,15 +29,11 @@ export interface CreateTerminal {
+   rows: number;
+   historyLines: number;
+ }
+-export interface RecoverTerminal extends TerminalIdentity {
++export interface TerminalSource {
+   sessionId: string;
+-  cols: number;
+-  rows: number;
++  socket: string;
+   historyLines: number;
+ }
+-export type TerminalSource =
+-  | ({ type: "create" } & CreateTerminal)
+-  | ({ type: "recover" } & RecoverTerminal);
+ export type TerminalEvent =
+   | { type: "output"; data: string }
+   | { type: "resize"; cols: number; rows: number };
+@@ -72,7 +53,6 @@ export type TerminalFrame =
+       historyLines: number;
+       snapshotBytes: number;
+       historyLimited: boolean;
+-      historyGap: boolean;
+     }
+   | { type: "resize"; cols: number; rows: number }
+   | { type: "ready" }
+@@ -88,25 +68,22 @@ export type RecorderRequest =
+       id: string;
+       sessionId: string;
+       options: ScreenOptions;
+-      historyGap: boolean;
+     }
+   | {
+       type: "wait";
+       id: string;
+       sessionId: string;
+       options: ScreenWait;
+-      historyGap: boolean;
+       deadline: number;
+     }
+-  | ({ id: string } & TerminalSource)
+-  | { type: "cancelCreate"; id: string; sessionId: string; createId: string }
++  | ({ type: "open"; id: string } & TerminalSource)
++  | { type: "ping"; id: string }
+   | { type: "end" | "redraw"; id: string; sessionId: string }
+   | {
+       type: "attach";
+       id: string;
+       sessionId: string;
+       attachmentId: string;
+-      historyGap: boolean;
+       history: "retained" | "screen";
+     }
+   | { type: "input"; sessionId: string; attachmentId: string; dataBase64: string }
+diff --git a/packages/shared/src/protocol/program-status.ts b/packages/shared/src/protocol/program-status.ts
+index e016bd1..e78ee0b 100644
+--- a/packages/shared/src/protocol/program-status.ts
++++ b/packages/shared/src/protocol/program-status.ts
+@@ -182,6 +182,14 @@ export class ProgramStatusStore {
+     return [...this.records.values()].map(({ record }) => ({ ...record }));
+   }
+ 
++  restore(records: ProgramStatusRecord[]) {
++    for (const record of records) {
++      if (!this.records.has(record.id)) {
++        this.records.set(record.id, { record, appearanceSeq: 0 });
++      }
++    }
++  }
++
+   find(matches: (record: ProgramStatusRecord) => boolean) {
+     for (const { record, appearanceSeq } of this.records.values()) {
+       if (matches(record)) {
+diff --git a/packages/shared/src/protocol/rpc.ts b/packages/shared/src/protocol/rpc.ts
+index 8d8b4d4..54a7104 100644
+--- a/packages/shared/src/protocol/rpc.ts
++++ b/packages/shared/src/protocol/rpc.ts
+@@ -139,7 +139,6 @@ interface RpcMethods extends GitWriteMethods {
+   >;
+   "sessions.rename": Contract<SessionParams & { name: string }, Session>;
+   "sessions.end": Contract<SessionParams, { ended: boolean }>;
+-  "sessions.recover": Contract<SessionParams, Session>;
+   "sessions.redraw": Contract<SessionParams, Session>;
+   "sessions.snapshot": Contract<SessionParams & ScreenOptions, SnapshotResult>;
+   "sessions.send": Contract<
+@@ -255,7 +254,6 @@ export const rpcTraits = {
+   "sessions.create": write,
+   "sessions.rename": write,
+   "sessions.end": write,
+-  "sessions.recover": write,
+   "sessions.redraw": write,
+   "sessions.snapshot": { ...read, oversizedSuccess: "failed" },
+   "sessions.send": write,
+diff --git a/packages/shared/src/protocol/terminal-observation.ts b/packages/shared/src/protocol/terminal-observation.ts
+index 927f197..44ce695 100644
+--- a/packages/shared/src/protocol/terminal-observation.ts
++++ b/packages/shared/src/protocol/terminal-observation.ts
+@@ -51,7 +51,6 @@ export interface TerminalScreen {
+   screen: ScreenLine[];
+   screenOmitted?: number;
+   tail?: { buffer: "normal"; omitted: number; lines: ScreenLine[] };
+-  historyGap: boolean;
+   synchronizedOutput: boolean;
+   programStatus: ProgramStatusRecord[];
+ }
+diff --git a/packages/shared/src/terminal/node.ts b/packages/shared/src/terminal/node.ts
+index 33f358b..0c96cea 100644
+--- a/packages/shared/src/terminal/node.ts
++++ b/packages/shared/src/terminal/node.ts
+@@ -1,9 +1,17 @@
+-import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+-import { readFileSync } from "node:fs";
+-import { writeFile } from "node:fs/promises";
++import { execFile, spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
++import { existsSync, readFileSync } from "node:fs";
++import { copyFile, link, writeFile } from "node:fs/promises";
+ import { dirname, join, resolve } from "node:path";
+ import { finished } from "node:stream/promises";
+-import { AppError, OperationError, limits, type TerminalEndedResult } from "../protocol/index.js";
++import { setTimeout as delay } from "node:timers/promises";
++import { promisify } from "node:util";
++import {
++  AppError,
++  OperationError,
++  limits,
++  type Session,
++  type TerminalEndedResult,
++} from "../protocol/index.js";
+ import type { CreateTerminal } from "../protocol/ipc.js";
+ import { nativeDirectory } from "../node/paths.js";
+ import { shellQuote } from "../template.js";
+@@ -16,6 +24,26 @@ export const tmuxBinary =
+   process.platform === "win32"
+     ? resolve(msysDirectory, "usr/bin/tmux.exe")
+     : resolve(nativeDirectory, "bin/tmux");
++/**
++ * tmux clients and servers of different releases cannot attach to each other, and a newer server
++ * can crash. Each terminal therefore keeps the binary it was started with, across upgrades.
++ */
++export function terminalBinary(socket: string): string {
++  const own = join(dirname(socket), "tmux");
++
++  return process.platform !== "win32" && existsSync(own) ? own : tmuxBinary;
++}
++
++async function keepTerminalBinary(socket: string): Promise<void> {
++  if (process.platform === "win32") {
++    return;
++  }
++
++  const own = join(dirname(socket), "tmux");
++
++  await link(tmuxBinary, own).catch(() => copyFile(tmuxBinary, own));
++}
++
+ export const ptyBridgeBinary =
+   process.platform === "win32"
+     ? resolve(msysDirectory, "usr/bin/pty-bridge.exe")
+@@ -28,7 +56,6 @@ export const terminfoDirectory =
+ export function sessionFiles(directory: string) {
+   return {
+     socket: join(directory, "tmux.sock"),
+-    pendingConfig: join(directory, "tmux.conf.pending"),
+     config: join(directory, "tmux.conf"),
+     paneLaunch: join(directory, "pane.json"),
+     paneExit: join(directory, "pane.exit"),
+@@ -146,6 +173,7 @@ export function terminalPreset(options: CreateTerminal) {
+     `set -g history-limit ${options.historyLines}`,
+     `set -g default-size ${options.cols}x${options.rows}`,
+     "set -g remain-on-exit on",
++    "set -g remain-on-exit-format ''",
+     "set -g mouse on",
+     "set -g allow-passthrough off",
+     "set -g program-status on",
+@@ -161,26 +189,147 @@ export function terminalPreset(options: CreateTerminal) {
+   ].join("\n");
+ }
+ 
+-export async function writePendingTerminalConfig(options: CreateTerminal): Promise<void> {
+-  const { pendingConfig } = sessionFiles(dirname(options.socket));
++const linuxPaneOomScoreAdjustment = 500;
++
++export type TerminalRecord = Pick<Session, "workspaceId" | "name" | "createdAt" | "historyLines">;
++
++// The registration lives in the server it describes, so the two cannot disagree or outlive
++// each other.
++const recordOption = "@kiteline";
++const socketRecreationMs = 200;
++
++function paneCommandLine(shell: string, command?: string): string[] {
++  const program = command === undefined ? [shell, "-l"] : [shell, "-lc", command];
++
++  if (process.platform !== "linux") {
++    return program;
++  }
+ 
+-  await writeFile(pendingConfig, terminalPreset(options), { mode: 0o600, flag: "wx" });
++  return [
++    "/bin/sh",
++    "-c",
++    `{ echo ${linuxPaneOomScoreAdjustment} > /proc/self/oom_score_adj; } 2>/dev/null; exec "$@"`,
++    "kiteline-pane",
++    ...program,
++  ];
+ }
+ 
+-export function tmuxServerMissing(
+-  error: unknown,
+-  options: { socketExpected?: boolean } = {},
+-): boolean {
+-  if (!(error instanceof Error)) {
+-    return false;
++// new-session is one synchronous question to one new server: a zero exit means the program runs.
++export async function createTerminal(
++  socket: string,
++  options: Omit<CreateTerminal, "socket"> & TerminalRecord,
++): Promise<void> {
++  const { config } = sessionFiles(dirname(socket));
++  const { workspaceId, name, createdAt, historyLines } = options;
++
++  await writeFile(config, terminalPreset(options), { mode: 0o600 });
++  await keepTerminalBinary(socket);
++
++  await tmux(
++    socket,
++    [
++      "-f",
++      config,
++      "-u",
++      "new-session",
++      "-d",
++      "-s",
++      tmuxSession,
++      "-x",
++      String(options.cols),
++      "-y",
++      String(options.rows),
++      // tmux removes one escape before a trailing argv semicolon.
++      ...paneCommandLine(options.shell, options.command).map((value) => value.replace(/;$/, "\\;")),
++      ";",
++      "set-option",
++      "-s",
++      recordOption,
++      JSON.stringify({ workspaceId, name, createdAt, historyLines } satisfies TerminalRecord),
++    ],
++    {
++      deadline: AbortSignal.timeout(limits.interactionTimeout),
++      // -c expands tmux formats; the new private server inherits this literal cwd.
++      cwd: options.workspacePath,
++      environment: terminalIdentityEnvironment(options),
++    },
++  );
++}
++
++export async function updateTerminalRecord(socket: string, record: TerminalRecord): Promise<void> {
++  await tmux(socket, ["set-option", "-s", recordOption, JSON.stringify(record)], {
++    deadline: AbortSignal.timeout(limits.interactionTimeout),
++  });
++}
++
++// The server's command line names its own random socket path, which proves whose process it is.
++async function findTerminalServer(socket: string): Promise<number | undefined> {
++  const { stdout } = await promisify(execFile)("ps", ["-eo", "pid=,args="], {
++    maxBuffer: 16 * 1024 * 1024,
++  });
++
++  const line = stdout.split("\n").find((value) => value.includes(` -S ${socket} `));
++
++  return line === undefined ? undefined : Number.parseInt(line, 10);
++}
++
++export async function inspectTerminal(
++  socket: string,
++  timeoutMs: number = limits.interactionTimeout,
++): Promise<{ record: TerminalRecord; alive: boolean } | undefined> {
++  const found = await queryTerminal(socket, timeoutMs);
++
++  if (found) {
++    return found;
++  }
++
++  // A missing socket path does not mean a missing program. tmux recreates its socket on SIGUSR1.
++  const server = await findTerminalServer(socket);
++
++  if (server === undefined) {
++    return undefined;
++  }
++
++  process.kill(server, "SIGUSR1");
++  await delay(socketRecreationMs);
++  const revived = await queryTerminal(socket, timeoutMs);
++
++  if (!revived) {
++    throw new AppError("command_failed", `tmux server ${server} runs without a reachable socket`);
++  }
++
++  return revived;
++}
++
++async function queryTerminal(
++  socket: string,
++  timeoutMs: number,
++): Promise<{ record: TerminalRecord; alive: boolean } | undefined> {
++  try {
++    const output = await tmux(
++      socket,
++      ["list-panes", "-a", "-F", `#{pane_dead} #{${recordOption}}`],
++      { deadline: AbortSignal.timeout(timeoutMs) },
++    );
++
++    return { alive: output.startsWith("0"), record: JSON.parse(output.slice(2)) as TerminalRecord };
++  } catch (error) {
++    if (tmuxServerMissing(error)) {
++      return undefined;
++    }
++
++    throw error;
+   }
++}
+ 
+-  if (/^no server running on |\(Connection refused\)$/.test(error.message)) {
+-    return true;
++export function tmuxServerMissing(error: unknown): boolean {
++  if (!(error instanceof Error)) {
++    return false;
+   }
+ 
+-  // A missing path is inconclusive once we know a POSIX server created its socket.
+-  return !options.socketExpected && error.message.endsWith("(No such file or directory)");
++  return /^no server running on |\((?:Connection refused|No such file or directory)\)$/.test(
++    error.message,
++  );
+ }
+ 
+ class TmuxClientInterrupted extends AppError {
+@@ -189,9 +338,10 @@ class TmuxClientInterrupted extends AppError {
+   }
+ }
+ 
+-type TmuxCommand =
++type TmuxCommand = { cwd?: string; environment?: Record<string, string> } & (
+   | { deadline?: AbortSignal; input?: undefined }
+-  | { deadline: AbortSignal; input: Uint8Array; cancelInput: AbortSignal };
++  | { deadline: AbortSignal; input: Uint8Array; cancelInput: AbortSignal }
++);
+ 
+ function waitForTmuxClient(
+   child: ChildProcessWithoutNullStreams,
+@@ -256,8 +406,13 @@ export async function tmux(
+       env: tmuxEnvironment(),
+     });
+   } else {
+-    child = spawn(tmuxBinary, ["-S", socket, ...args], {
+-      env: { ...tmuxEnvironment(), LC_ALL: "C.UTF-8" },
++    child = spawn(terminalBinary(socket), ["-S", socket, ...args], {
++      cwd: options.cwd,
++      env: {
++        ...tmuxEnvironment(),
++        // A new server hands its environment to the program; keep the locale the user chose.
++        ...(options.environment ?? { LC_ALL: "C.UTF-8" }),
++      },
+       stdio: "pipe",
+       signal,
+       killSignal: options.input ? "SIGTERM" : "SIGKILL",
+diff --git a/packages/shared/src/terminal/windows.ts b/packages/shared/src/terminal/windows.ts
+index c32f156..8ae67fd 100644
+--- a/packages/shared/src/terminal/windows.ts
++++ b/packages/shared/src/terminal/windows.ts
+@@ -30,7 +30,10 @@ export function paneCommand(socket: string) {
+   ];
+ }
+ 
+-export async function startTerminalServer(options: CreateTerminal, timeout: number) {
++export async function startTerminalServer(
++  options: CreateTerminal & { socket: string },
++  timeout: number,
++) {
+   const { config, paneLaunch } = sessionFiles(dirname(options.socket));
+ 
+   const launch: PaneLaunch = {
+diff --git a/packages/terminal-recorder/src/attachment.ts b/packages/terminal-recorder/src/attachment.ts
+index 49fccc5..29e3f37 100644
+--- a/packages/terminal-recorder/src/attachment.ts
++++ b/packages/terminal-recorder/src/attachment.ts
+@@ -23,7 +23,7 @@ function* eventPieces(event: TerminalEvent): Generator<Piece> {
+   }
+ }
+ 
+-function* restore(snapshot: Snapshot, historyLines: number, historyGap: boolean): Generator<Piece> {
++function* restore(snapshot: Snapshot, historyLines: number): Generator<Piece> {
+   yield {
+     type: "restore.begin",
+     cols: snapshot.cols,
+@@ -31,7 +31,6 @@ function* restore(snapshot: Snapshot, historyLines: number, historyGap: boolean)
+     historyLines,
+     snapshotBytes: snapshot.data.length,
+     historyLimited: snapshot.historyLimited,
+-    historyGap,
+   };
+ 
+   yield* chunks(snapshot.data);
+@@ -52,14 +51,26 @@ export class Attachment {
+   private sent = 0;
+   private consumed = 0;
+   private closed = false;
++  private lagging = false;
+   constructor(
+     readonly id: string,
+     private send: (piece: Piece) => boolean,
+     private onClose: () => void,
++    private refresh: () => void,
+   ) {}
+ 
+-  start(snapshot: Snapshot, historyLines: number, historyGap: boolean) {
+-    this.restoration = restore(snapshot, historyLines, historyGap);
++  /** Replace everything the display missed with the current screen and history. */
++  catchUp({ cols, rows, data, tail }: Snapshot) {
++    this.lagging = false;
++    this.output({ type: "resize", cols, rows });
++    this.output({ type: "output", data: `\x1bc${data.toString()}` });
++    for (const event of tail) {
++      this.output(event);
++    }
++  }
++
++  start(snapshot: Snapshot, historyLines: number) {
++    this.restoration = restore(snapshot, historyLines);
+     this.pump();
+   }
+ 
+@@ -70,11 +81,15 @@ export class Attachment {
+ 
+     const bytes = eventCost(event);
+ 
++    if (this.lagging) {
++      return;
++    }
++
+     if (this.pendingBytes + bytes > limits.terminalDisplayBytes) {
+-      this.fail(
+-        new AppError("limit_exceeded", "Display is receiving output too slowly; reconnect"),
+-        { reason: terminalSlowDisplayReason },
+-      );
++      // Skip ahead instead of disconnecting: the current screen replaces what was not sent.
++      this.lagging = true;
++      this.pending = [];
++      this.pendingBytes = this.pieceCost;
+ 
+       return;
+     }
+@@ -152,6 +167,10 @@ export class Attachment {
+       const piece = this.held ?? this.next();
+ 
+       if (!piece) {
++        if (this.lagging && this.sent === this.consumed) {
++          this.refresh();
++        }
++
+         break;
+       }
+ 
+diff --git a/packages/terminal-recorder/src/capture.ts b/packages/terminal-recorder/src/capture.ts
+new file mode 100644
+index 0000000..4f5f857
+--- /dev/null
++++ b/packages/terminal-recorder/src/capture.ts
+@@ -0,0 +1,95 @@
++export interface CapturedScreen {
++  cols: number;
++  rows: number;
++  title: string;
++  data: string;
++}
++
++const fields = [
++  "pane_width",
++  "pane_height",
++  "alternate_on",
++  "cursor_x",
++  "cursor_y",
++  "cursor_flag",
++  "keypad_cursor_flag",
++  "keypad_flag",
++  "insert_flag",
++  "origin_flag",
++  "wrap_flag",
++  "mouse_standard_flag",
++  "mouse_button_flag",
++  "mouse_all_flag",
++  "mouse_sgr_flag",
++  "scroll_region_upper",
++  "scroll_region_lower",
++  "history_size",
++  "alternate_saved_x",
++  "alternate_saved_y",
++];
++
++// One command line runs without the pane advancing between its parts.
++export function captureCommand(pane: string) {
++  const commands = [
++    `display-message -p -t ${pane} '${fields.map((name) => `#{${name}}`).join(" ")} #{pane_title}'`,
++    // -J keeps wrapped lines whole, so the new terminal wraps and later reflows them itself.
++    `capture-pane -p -e -J -S - -E -1 -t ${pane}`,
++    `capture-pane -p -e -a -q -t ${pane}`,
++    `capture-pane -p -e -t ${pane}`,
++  ];
++
++  return { commands: commands.join(" ; "), count: commands.length };
++}
++
++export function restoreScreen([state, history, saved, visible]: string[][]): CapturedScreen {
++  const words = state![0]!.split(" ");
++  const value = Object.fromEntries(fields.map((name, index) => [name, Number(words[index])]));
++
++  const { pane_width: cols, pane_height: rows } = value as {
++    pane_width: number;
++    pane_height: number;
++  };
++
++  const mode = (flag: string, on: string, off = "") => (value[flag] ? on : off);
++  const move = (row: number, column: number) => `\x1b[${row + 1};${column + 1}H`;
++
++  // Position every row, including the last, so painting the screen cannot scroll it.
++  const paint = (lines: string[]) =>
++    "\x1b[?7l" +
++    lines
++      .slice(0, rows)
++      .map((line, index) => `${move(index, 0)}${line}\x1b[0m`)
++      .join("") +
++    "\x1b[?7h";
++
++  let data = "\x1bc";
++
++  if (value.history_size) {
++    data += history!.map((line) => `${line}\x1b[0m\r\n`).join("") + "\r\n".repeat(rows - 1);
++  }
++
++  if (value.alternate_on) {
++    data +=
++      paint(saved!) + move(value.alternate_saved_y!, value.alternate_saved_x!) + "\x1b[?1049h";
++  }
++
++  data += paint(visible!);
++  if (value.scroll_region_upper !== 0 || value.scroll_region_lower !== rows - 1) {
++    data += `\x1b[${value.scroll_region_upper! + 1};${value.scroll_region_lower! + 1}r`;
++  }
++
++  data +=
++    mode("insert_flag", "\x1b[4h") +
++    mode("wrap_flag", "", "\x1b[?7l") +
++    mode("keypad_cursor_flag", "\x1b[?1h") +
++    mode("keypad_flag", "\x1b=") +
++    mode("mouse_standard_flag", "\x1b[?1000h") +
++    mode("mouse_button_flag", "\x1b[?1002h") +
++    mode("mouse_all_flag", "\x1b[?1003h") +
++    mode("mouse_sgr_flag", "\x1b[?1006h") +
++    mode("origin_flag", "\x1b[?6h") +
++    move(value.cursor_y! - (value.origin_flag ? value.scroll_region_upper! : 0), value.cursor_x!) +
++    mode("cursor_flag", "\x1b[?25h", "\x1b[?25l");
++
++  return { cols, rows, title: words.slice(fields.length).join(" "), data };
++}
+diff --git a/packages/terminal-recorder/src/control.ts b/packages/terminal-recorder/src/control.ts
+index 2236e77..af321d1 100644
+--- a/packages/terminal-recorder/src/control.ts
++++ b/packages/terminal-recorder/src/control.ts
+@@ -1,58 +1,24 @@
+ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+-import { rename } from "node:fs/promises";
+-import { dirname, join } from "node:path";
+-import { finished } from "node:stream/promises";
+-import type { Readable, Writable } from "node:stream";
+-import { AppError, asError, limits, type KitelineError } from "@kiteline/shared/protocol";
++import { AppError } from "@kiteline/shared/protocol";
++import type { TerminalIdentity, TerminalSource } from "@kiteline/shared/protocol/ipc";
+ import { readLines } from "@kiteline/shared/protocol/stdio";
+ import { BytePrefix } from "@kiteline/shared/node/buffers";
+ import {
+-  msysDirectory,
+-  msysPath,
+   readPaneLife,
+-  sessionFiles,
+-  shellWords,
+-  terminalIdentityEnvironment,
+-  tmuxBinary,
++  terminalBinary,
+   tmuxEnvironment,
+   tmuxSession,
+-  type PaneLife,
+ } from "@kiteline/shared/terminal/node";
+-import { paneCommand } from "@kiteline/shared/terminal/windows";
+-import { spawnJob, type JobChild } from "@kiteline/shared/windows/job";
+-import {
+-  recorderStartupCheckFailed,
+-  type TerminalSource,
+-  type TerminalIdentity,
+-} from "@kiteline/shared/protocol/ipc";
+-
+-const linuxPaneOomScoreAdjustment = 500;
+-
+-class ControlDisconnected extends Error {}
+-
+-function configurationError(line: string): AppError | undefined {
+-  if (!/^%config-error(?: |$)/.test(line)) {
+-    return;
+-  }
+-
+-  return new AppError(recorderStartupCheckFailed, `tmux configuration failed: ${line}`);
+-}
++import { captureCommand, restoreScreen, type CapturedScreen } from "./capture.js";
+ 
+ interface Pending {
+   resolve: (result: string[]) => void;
+   reject: (error: Error) => void;
+   cancel: () => void;
+-  // Runs before later pane events. A failed check or capture-group member faults Control;
+-  // its block stays pending until dispose rejects it too.
++  // Runs before later pane events in the same read.
+   consumeReply?: (lines: string[]) => void;
+ }
+ 
+-interface CapturedScreen {
+-  cols: number;
+-  rows: number;
+-  data: string;
+-}
+-
+ interface ControlEvents {
+   output: (data: Buffer) => void;
+   resize: (cols: number, rows: number) => void;
+@@ -91,24 +57,23 @@ export function decodeOutput(value: Buffer) {
+   return result.subarray(0, length);
+ }
+ 
++// tmux stops sending after this lag and lets the program run on; the screen is then captured again.
++const pauseAfterSeconds = 1;
++const statusOption = "@kiteline-status";
++
+ export class Control {
+   private child?: ChildProcessWithoutNullStreams;
+-  private job?: JobChild;
+-  private stdin?: Writable;
+-  private starting?: Promise<TerminalIdentity>;
+   private stopped?: Promise<void>;
+   private pending: Pending[] = [];
+-  private block?: { guard: string; lines: string[]; bytes: number; pending: Pending };
++  private block?: { guard: string; lines: string[]; pending: Pending };
+   private stderr = new BytePrefix(8192);
+-  private startup: "checking" | "subscribed" | "query-replied" | "ready" = "checking";
+-  private startupWriteError?: ControlDisconnected;
+-  private initialDeath?: number | null;
+-  // Pane events before the capture reply are already in the captured screen; later ones must
+-  // reach the model.
+-  private captured: boolean;
++  // Pane events before the capture reply are already in the captured screen.
++  private captured = false;
++  private exited = false;
+   identity?: TerminalIdentity;
++  /** Program status that tmux kept for us while no recorder was watching. */
++  savedStatus = "";
+   paused = false;
+-  private stdout?: Readable;
+   private resumed = new Set<() => void>();
+   private deadlines = new Set<{
+     run: () => void;
+@@ -126,10 +91,6 @@ export class Control {
+     return this.abort.signal;
+   }
+ 
+-  get spawnedControlClient(): boolean {
+-    return this.child?.pid !== undefined || this.job !== undefined;
+-  }
+-
+   schedule = (run: () => void) => {
+     const deadline = {
+       run,
+@@ -174,9 +135,9 @@ export class Control {
+     }
+ 
+     if (paused) {
+-      this.stdout?.pause();
++      this.child?.stdout.pause();
+     } else {
+-      this.stdout?.resume();
++      this.child?.stdout.resume();
+       for (const resume of this.resumed) {
+         resume();
+       }
+@@ -197,333 +158,93 @@ export class Control {
+     private options: TerminalSource,
+     private events: ControlEvents,
+     private timeout: number,
+-  ) {
+-    this.captured = options.type === "create";
+-  }
+-
+-  start(): Promise<TerminalIdentity> {
+-    return (this.starting ??= this.completeStartup());
+-  }
+-
+-  private async completeStartup(): Promise<TerminalIdentity> {
+-    try {
+-      await this.startClientAndCheckPane();
+-      if (this.startupWriteError) {
+-        this.dispose(this.startupWriteError);
+-      }
+-    } catch (error) {
+-      this.dispose(error instanceof Error ? error : new Error(String(error)));
+-    }
+-
+-    // A later line in the same read can close Control before the last command resumes.
+-    const failure: unknown = this.signal.reason;
+-
+-    if (failure !== undefined && !(failure instanceof ControlDisconnected)) {
+-      if (!this.startupWriteError) {
+-        throw failure;
+-      }
+-
+-      const { code, message, details }: KitelineError = asError(failure);
+-
+-      throw new AppError(code, `${message}; ${this.startupWriteError.message}`, details);
+-    }
+-
+-    const disconnect: ControlDisconnected | undefined = this.startupWriteError ?? failure;
+-
+-    if (!this.identity) {
+-      throw disconnect;
+-    }
+-
+-    if (disconnect) {
+-      if (this.options.type !== "create") {
+-        throw disconnect;
+-      }
+-
+-      if (this.startup !== "query-replied" && this.initialDeath === undefined) {
+-        throw disconnect;
+-      }
+-    }
+-
+-    this.startup = "ready";
+-    if (this.initialDeath !== undefined) {
+-      this.events.dead(this.initialDeath);
+-    } else if (disconnect) {
+-      this.events.fault(disconnect);
+-    }
+-
+-    return this.identity;
+-  }
+-
+-  private async startClientAndCheckPane(): Promise<void> {
+-    const o = this.options;
+-    const creating = o.type === "create";
+-    const { config, pendingConfig } = sessionFiles(dirname(o.socket));
+-
+-    if (creating && process.platform !== "win32") {
+-      // Claim the config before spawning tmux so the agent can check an interrupted handoff.
+-      await rename(pendingConfig, config);
+-    }
+-
+-    if (this.disposed) {
+-      throw new AppError("cancelled", "Terminal creation interrupted");
+-    }
+-
+-    const started = this.expect(
+-      creating
+-        ? (lines) => {
+-            // Prestarted tmux can report config errors inside new-session's successful reply.
+-            for (const line of lines.slice(1)) {
+-              const error = configurationError(line);
+-
+-              if (error) {
+-                throw error;
+-              }
+-            }
+-          }
+-        : undefined,
++  ) {}
++
++  /** Attach to a running terminal and rebuild its screen and history from tmux. */
++  async start(): Promise<TerminalIdentity> {
++    const child = spawn(
++      terminalBinary(this.options.socket),
++      [
++        "-S",
++        this.options.socket,
++        "-u",
++        "-C",
++        "attach-session",
++        "-f",
++        `pause-after=${pauseAfterSeconds}`,
++        "-E",
++        "-t",
++        tmuxSession,
++      ],
++      { env: tmuxEnvironment(), stdio: "pipe" },
+     );
+ 
+-    void started.catch(() => {});
+-    let shell: string[] = [];
+-
+-    if (o.type === "create") {
+-      if (o.command === undefined) {
+-        shell = [o.shell, "-l"];
+-      } else {
+-        shell = [o.shell, "-lc", o.command];
+-      }
+-    }
+-
+-    let pane: string[];
+-
+-    if (process.platform === "win32") {
+-      pane = paneCommand(o.socket);
+-    } else if (process.platform === "linux") {
+-      pane = [
+-        "/bin/sh",
+-        "-c",
+-        `{ echo ${linuxPaneOomScoreAdjustment} > /proc/self/oom_score_adj; } 2>/dev/null; exec "$@"`,
+-        "kiteline-pane",
+-        ...shell,
+-      ];
+-    } else {
+-      pane = shell;
+-    }
++    this.child = child;
++    child.on("error", (error) => this.fail(error));
+ 
+-    const command = creating
+-      ? [
+-          "new-session",
+-          "-f",
+-          "flow-control",
+-          "-P",
+-          "-F",
+-          "#{pane_id} #{window_id}",
+-          "-s",
+-          tmuxSession,
+-          "-x",
+-          String(o.cols),
+-          "-y",
+-          String(o.rows),
+-          // tmux removes one escape before a trailing argv semicolon.
+-          ...pane.map((value) => value.replace(/;$/, "\\;")),
+-        ]
+-      : ["attach-session", "-f", "flow-control", "-E", "-t", tmuxSession];
+-
+-    if (!creating) {
+-      this.identity = o;
+-    }
+-
+-    let stdout;
+-    let stderr;
+-
+-    if (process.platform === "win32") {
+-      const args = ["-N", "-S", msysPath(o.socket), "-f", msysPath(config), "-u", "-C", ...command];
+-
+-      this.job = await spawnJob(
+-        join(msysDirectory, "usr/bin/script.exe"),
+-        [
+-          "-qef",
+-          "-E",
+-          "never",
+-          "-c",
+-          "/usr/bin/stty raw -echo && exec " + shellWords([msysPath(tmuxBinary), ...args]),
+-          "/dev/null",
+-        ],
+-        { cwd: creating ? o.workspacePath : undefined, env: tmuxEnvironment() },
+-      );
+-
+-      const job = this.job;
+-
+-      this.stdin = job.stdin!;
+-      stdout = job.stdout!;
+-      stderr = job.stderr!;
+-
+-      const drained = Promise.all([
+-        finished(stdout, { writable: false, cleanup: true }),
+-        finished(stderr, { writable: false, cleanup: true }),
+-      ]);
+-
+-      void drained.catch(() => {});
+-
+-      this.stopped = (async () => {
+-        await job.exited;
+-        await job.stop();
+-        await drained;
+-        this.reportConnectionClosed();
+-      })().catch((error: unknown) =>
+-        this.fail(error instanceof Error ? error : new Error(String(error))),
+-      );
+-    } else {
+-      this.child = spawn(tmuxBinary, ["-S", o.socket, "-f", config, "-u", "-C", ...command], {
+-        // -c expands tmux formats; the new private server inherits this literal cwd.
+-        cwd: creating ? o.workspacePath : undefined,
+-        env: { ...tmuxEnvironment(), ...(creating ? terminalIdentityEnvironment(o) : {}) },
+-        stdio: "pipe",
++    this.stopped = new Promise<void>((resolve) => {
++      child.on("close", () => {
++        this.fail(new Error(this.stderr.text().trim() || "tmux control connection closed"));
++        resolve();
+       });
+-
+-      this.stdin = this.child.stdin;
+-      stdout = this.child.stdout;
+-      stderr = this.child.stderr;
+-      this.child.on("error", (error) => this.fail(error));
+-
+-      this.stopped = new Promise<void>((resolve) => {
+-        this.child!.on("close", () => {
+-          this.reportConnectionClosed();
+-          resolve();
+-        });
+-      });
+-    }
+-
+-    this.stdin.on("error", (error: Error): void => {
+-      if (this.disposed) {
+-        return;
+-      }
+-
+-      if (this.startup !== "ready") {
+-        // The pending command's reply or a startup rejection may still be in stdout.
+-        this.startupWriteError ??= new ControlDisconnected(error.message);
+-
+-        return;
+-      }
+-
+-      this.fail(error);
+     });
+ 
+-    stderr.on("data", (data: Buffer) => {
+-      this.stderr.append(data);
+-    });
++    child.stdin.on("error", (error: Error) => this.fail(error));
++    child.stderr.on("data", (data: Buffer) => this.stderr.append(data));
+ 
+-    this.stdout = stdout;
++    const attached = this.expect();
+ 
+     readLines(
+-      stdout,
++      child.stdout,
+       (line) => this.line(line),
+       (error) => this.fail(error),
+     );
+ 
+-    if (this.disposed) {
+-      this.terminate();
+-      throw new AppError("cancelled", "Terminal creation interrupted");
+-    }
+-
+-    const output = await started;
++    await attached;
+ 
+-    const identity = creating
+-      ? output
+-      : await this.command(`display-message -p -t ${tmuxSession} '#{pane_id} #{window_id}'`);
++    const [ids = ""] = await this.command(
++      `display-message -p -t ${tmuxSession} '#{pane_id} #{window_id} #{${statusOption}}'`,
++    );
+ 
+-    const match = /^(%\d+) (@\d+)$/.exec(identity[0] ?? "");
++    const [paneId = "", windowId = "", savedStatus = ""] = ids.split(" ");
+ 
+-    if (!match) {
+-      throw new Error("tmux did not return the terminal identity");
+-    }
++    this.savedStatus = savedStatus;
+ 
+-    this.identity = {
+-      socket: o.socket,
+-      paneId: match[1]!,
+-      windowId: match[2]!,
+-    };
++    this.identity = { paneId, windowId };
++    await this.command("refresh-client -B 'life:%*:#{pane_dead} #{pane_dead_status}'");
++    await this.capture(paneId);
+ 
+-    await this.command("display-message -p '#{client_flags}'", (flags) => {
+-      if (!flags[0]?.split(",").includes("flow-control")) {
+-        throw new AppError(
+-          recorderStartupCheckFailed,
+-          "tmux control client is missing the flow-control flag",
+-        );
+-      }
+-    });
++    const [life = ""] = await this.command(
++      `display-message -p -t ${paneId} '#{pane_dead} #{pane_dead_status}'`,
++    );
+ 
+-    await this.command(`refresh-client -B 'life:%*:${this.lifeFormat}'`, (): void => {
+-      this.startup = "subscribed";
+-    });
++    this.reportLife(life);
+ 
+-    await this.command(this.paneLifeCommand(this.identity.paneId), (lines: string[]): void => {
+-      this.startup = "query-replied";
+-      this.reportPaneExit(readPaneLife(this.options.socket, lines[0] ?? ""));
+-    });
++    return this.identity;
+   }
+ 
+-  async capture(): Promise<void> {
+-    if (this.disposed) {
+-      throw new AppError("recording_unavailable", "Recording interrupted");
+-    }
+-
+-    const pane = this.identity!.paneId;
+-    let fields: number[] = [];
+-
+-    const state = this.expect((format) => {
+-      const values = format[0]?.split(" ").map(Number);
+-
+-      if (!values || values.length !== 7 || values.some((value) => !Number.isSafeInteger(value))) {
+-        throw new AppError("io_error", "Could not read the existing terminal screen");
+-      }
+-
+-      fields = values;
+-    });
+-
+-    const screen = this.expect((lines) => {
+-      const [cols, rows, alternate, cursorX, cursorY, cursorVisible, applicationCursor] = fields;
+-      const resetTerminal = "\x1bc";
+-      const restoreBuffer = alternate ? "\x1b[?1049h" : "";
+-      const disableWrapping = "\x1b[?7l";
+-
+-      // Position each row directly, including the last row, so recovery cannot scroll it away.
+-      const restoreRows = lines
+-        .slice(0, rows)
+-        .map((line, index) => `\x1b[${index + 1};1H${line}\x1b[0m`)
+-        .join("");
+-
+-      const enableWrapping = "\x1b[?7h";
+-      const restoreCursor = `\x1b[${cursorY! + 1};${cursorX! + 1}H`;
+-      const restoreCursorVisibility = `\x1b[?25${cursorVisible ? "h" : "l"}`;
+-      const restoreCursorKeys = `\x1b[?1${applicationCursor ? "h" : "l"}`;
+-
+-      // Restore before readLines delivers notifications following this reply in the same chunk.
+-      this.events.restore({
+-        cols: cols!,
+-        rows: rows!,
+-        data:
+-          resetTerminal +
+-          restoreBuffer +
+-          disableWrapping +
+-          restoreRows +
+-          enableWrapping +
+-          restoreCursor +
+-          restoreCursorVisibility +
+-          restoreCursorKeys,
+-      });
+-
+-      this.captured = true;
+-    });
+-
+-    const completed = Promise.all([state, screen]);
++  async capture(pane = this.identity!.paneId, resume = false): Promise<void> {
++    const parts: string[][] = [];
++    const { commands, count } = captureCommand(pane);
++    const continued = resume ? [this.expect()] : [];
++
++    const replies = Array.from({ length: count }, (_, index) =>
++      this.expect((lines) => {
++        parts.push(lines);
++        if (index === count - 1) {
++          // Restore before readLines delivers notifications following this reply.
++          this.events.restore(restoreScreen(parts));
++          this.captured = true;
++        }
++      }),
++    );
+ 
+-    this.stdin!.write(
+-      `display-message -p -t ${pane} '#{pane_width} #{pane_height} #{alternate_on} #{cursor_x} #{cursor_y} #{cursor_flag} #{keypad_cursor_flag}' ; ` +
+-        `capture-pane -p -e -t ${pane}\n`,
++    // Output continues exactly where this capture ends, because one line runs without a break.
++    this.child!.stdin.write(
++      (resume ? `refresh-client -A '${pane}:continue' ; ` : "") + commands + "\n",
+     );
+ 
+-    await completed;
++    await Promise.all([...continued, ...replies]);
+   }
+ 
+   private expect(consumeReply?: (lines: string[]) => void): Promise<string[]> {
+@@ -532,34 +253,29 @@ export class Control {
+         this.fail(new AppError("timeout", "tmux control command timed out")),
+       );
+ 
+-      this.pending.push({
+-        resolve,
+-        reject,
+-        cancel,
+-        consumeReply,
+-      });
++      this.pending.push({ resolve, reject, cancel, consumeReply });
+     });
+   }
+ 
+-  command(value: string, consumeReply?: (lines: string[]) => void): Promise<string[]> {
++  command(value: string): Promise<string[]> {
+     if (this.disposed) {
+       return Promise.reject(new AppError("recording_unavailable", "Recording interrupted"));
+     }
+ 
+-    if (this.startupWriteError) {
+-      return Promise.reject(this.startupWriteError);
+-    }
+-
+-    const result = this.expect(consumeReply);
++    const result = this.expect();
+ 
+-    this.stdin!.write(value + "\n");
++    this.child!.stdin.write(value + "\n");
+ 
+     return result;
+   }
+ 
++  async saveStatus(value: string): Promise<void> {
++    await this.command(`set-option -s ${statusOption} '${value}'`);
++  }
++
+   async resize(cols: number, rows: number, signal?: AbortSignal) {
+     if (!this.identity) {
+-      throw new AppError("busy", "Terminal is still being created");
++      throw new AppError("busy", "Terminal is still opening");
+     }
+ 
+     await this.command(`select-window -t ${this.identity.windowId}`);
+@@ -567,51 +283,20 @@ export class Control {
+     await this.command(`refresh-client -C ${cols}x${rows}`);
+   }
+ 
+-  private get lifeFormat(): string {
+-    return process.platform === "win32" ? "#{pane_dead}" : "#{pane_dead} #{pane_dead_status}";
+-  }
+-
+-  private paneLifeCommand(paneId: string): string {
+-    return `display-message -p -t ${paneId} '${this.lifeFormat}'`;
+-  }
+-
+-  async queryPaneLife(paneId: string): Promise<PaneLife | undefined> {
+-    const lines: string[] = await this.command(this.paneLifeCommand(paneId));
+-
+-    return readPaneLife(this.options.socket, lines[0] ?? "");
+-  }
++  private reportLife(value: string): void {
++    const life = readPaneLife(this.options.socket, value);
+ 
+-  get paneForExitCheck(): string | undefined {
+-    if (this.startup !== "ready" || !this.captured || this.disposed) {
++    if (!this.captured || !life || life.alive || this.exited) {
+       return;
+     }
+ 
+-    return this.identity?.paneId;
+-  }
+-
+-  private reportPaneExit(state: PaneLife | undefined): void {
+-    if (state && !state.alive) {
+-      if (this.startup === "ready") {
+-        this.events.dead(state.exitCode);
+-      } else if (this.startup !== "checking") {
+-        this.initialDeath = state.exitCode;
+-      }
+-    }
+-  }
++    this.exited = true;
+ 
+-  private readSubscribedPaneLife(text: string): PaneLife | undefined {
+-    const life: Record<string, string> | undefined =
+-      /^%subscription-changed life \$\d+ (?<windowId>@\d+) \d+ (?<paneId>%\d+) : (?<state>.*)$/.exec(
+-        text,
+-      )?.groups;
+-
+-    if (!life?.state || !this.identity) {
+-      return;
+-    }
+-
+-    if (life.windowId === this.identity.windowId && life.paneId === this.identity.paneId) {
+-      return readPaneLife(this.options.socket, life.state);
+-    }
++    // tmux may end the stream before the last output, but its screen has all of it.
++    void this.capture(undefined, true).then(
++      () => this.events.dead(life.exitCode),
++      (error: Error) => this.fail(error),
++    );
+   }
+ 
+   private line(line: Buffer): void {
+@@ -622,118 +307,75 @@ export class Control {
+     const text = line.toString("utf8");
+ 
+     if (this.block) {
+-      const block = this.block;
+-
+-      if (text === `%end ${block.guard}` || text === `%error ${block.guard}`) {
+-        const error = text.startsWith("%error ")
+-          ? new AppError("command_failed", block.lines.join("\n"))
+-          : undefined;
++      const { guard, lines, pending } = this.block;
+ 
+-        if (error && (this.startup !== "ready" || block.pending.consumeReply)) {
+-          throw error;
+-        }
++      if (text !== `%end ${guard}` && text !== `%error ${guard}`) {
++        lines.push(text);
+ 
+-        block.pending.consumeReply?.(block.lines);
++        return;
++      }
+ 
+-        this.block = undefined;
+-        block.pending.cancel();
+-        if (error) {
+-          block.pending.reject(error);
+-        } else {
+-          block.pending.resolve(block.lines);
+-        }
++      this.block = undefined;
++      pending.cancel();
++      if (text.startsWith("%error ")) {
++        pending.reject(new AppError("command_failed", lines.join("\n")));
+       } else {
+-        block.bytes += line.length;
+-        if (block.bytes > limits.controlMessageBytes) {
+-          throw new AppError("limit_exceeded", "tmux command result exceeds the size limit");
+-        }
+-
+-        block.lines.push(text);
++        pending.consumeReply?.(lines);
++        pending.resolve(lines);
+       }
+ 
+       return;
+     }
+ 
+-    const configError = configurationError(text);
++    if (text.startsWith("%extended-output ")) {
++      if (this.captured) {
++        this.events.output(decodeOutput(line.subarray(line.indexOf(" : ") + 3)));
++      }
+ 
+-    if (configError) {
+-      throw configError;
++      return;
+     }
+ 
+-    const beginPrefix = "%begin ";
++    if (text.startsWith("%pause ")) {
++      this.captured = false;
++      void this.capture(undefined, true).catch((error: Error) => this.fail(error));
++
++      return;
++    }
+ 
+-    if (text.startsWith(beginPrefix)) {
++    if (text.startsWith("%begin ")) {
+       const pending = this.pending.shift();
+ 
+       if (!pending) {
+         throw new Error("tmux command stream lost its request boundary");
+       }
+ 
+-      this.block = { guard: text.slice(beginPrefix.length), lines: [], bytes: 0, pending };
++      this.block = { guard: text.slice("%begin ".length), lines: [], pending };
+ 
+       return;
+     }
+ 
+-    const output = /^%output (%\d+) /.exec(text);
+-
+-    if (output) {
+-      if (this.identity && output[1] !== this.identity.paneId) {
+-        throw new Error("An unexpected pane appeared in the managed terminal");
+-      }
+-
+-      const data = decodeOutput(line.subarray(output[0].length));
++    const layout = /^%layout-change @\d+ [^,]+,(\d+)x(\d+),0,0,\d+ /.exec(text);
+ 
++    if (layout) {
+       if (this.captured) {
+-        this.events.output(data);
++        this.events.resize(Number(layout[1]), Number(layout[2]));
+       }
+ 
+       return;
+     }
+ 
+-    if (text.startsWith("%layout-change ")) {
+-      const layout =
+-        /^%layout-change (?<windowId>@\d+) [^,]+,(?<cols>\d+)x(?<rows>\d+),0,0,(?<paneNumber>\d+) /.exec(
+-          text,
+-        )?.groups;
+-
+-      if (
+-        !layout ||
+-        (this.identity &&
+-          (layout.windowId !== this.identity.windowId ||
+-            `%${layout.paneNumber}` !== this.identity.paneId))
+-      ) {
+-        throw new Error("Managed terminal layout changed");
+-      }
++    const life = /^%subscription-changed life .* : (.*)$/.exec(text);
+ 
+-      if (this.captured) {
+-        this.events.resize(Number(layout.cols), Number(layout.rows));
+-      }
+-
+-      return;
+-    }
+-
+-    if (text.startsWith("%subscription-changed life ")) {
+-      this.reportPaneExit(this.readSubscribedPaneLife(text));
+-    } else if (/^%exit(?: |$)/.test(text)) {
+-      throw new ControlDisconnected(`Terminal recording interrupted: ${text}`);
+-    } else if (/^%(?:pause|continue|extended-output)(?: |$)/.test(text)) {
++    if (life) {
++      this.reportLife(life[1]!);
++    } else if (/^%(?:exit)(?: |$)/.test(text)) {
+       throw new Error(`Terminal recording interrupted: ${text}`);
+     }
+   }
+ 
+-  private reportConnectionClosed(): void {
+-    this.fail(
+-      new ControlDisconnected(this.stderr.text().trim() || "tmux control connection closed"),
+-    );
+-  }
+-
+   private fail(error: Error): void {
+-    if (this.disposed) {
+-      return;
+-    }
+-
+-    this.dispose(error);
+-    if (this.startup === "ready") {
++    if (!this.disposed) {
++      this.dispose(error);
+       this.events.fault(error);
+     }
+   }
+@@ -744,43 +386,26 @@ export class Control {
+     }
+ 
+     this.abort.abort(error);
+-    this.stdout?.resume();
+     for (const resume of this.resumed) {
+       resume();
+     }
+ 
+     this.resumed.clear();
+-    if (this.block) {
+-      this.block.pending.cancel();
+-      this.block.pending.reject(error);
+-      this.block = undefined;
+-    }
+-
+-    for (const pending of this.pending.splice(0)) {
++    for (const pending of [...(this.block ? [this.block.pending] : []), ...this.pending]) {
+       pending.cancel();
+       pending.reject(error);
+     }
+ 
+-    this.terminate();
+-  }
+-
+-  private terminate() {
+-    this.job?.terminate();
+-    this.child?.kill("SIGTERM");
+-  }
+-
+-  forceClose(error: Error): void {
+-    // SIGTERM waits for the server, which also holds the other end of the control output pipe.
++    this.block = undefined;
++    this.pending = [];
++    // The server keeps the program; this only ends one of its clients.
+     this.child?.kill("SIGKILL");
+     this.child?.stdout.destroy();
+     this.child?.stderr.destroy();
+-    this.dispose(error);
+   }
+ 
+   async close(): Promise<void> {
+     this.dispose();
+-    await this.starting?.catch(() => {});
+     await this.stopped;
+-    this.stdin?.destroy();
+   }
+ }
+diff --git a/packages/terminal-recorder/src/input.ts b/packages/terminal-recorder/src/input.ts
+index 224c9d6..eb8769d 100644
+--- a/packages/terminal-recorder/src/input.ts
++++ b/packages/terminal-recorder/src/input.ts
+@@ -4,14 +4,13 @@ import type {
+   InputPosition,
+   SessionInput,
+ } from "@kiteline/shared/protocol";
+-import { AppError, OperationError, asError } from "@kiteline/shared/protocol";
++import { AppError, OperationError, asError, limits } from "@kiteline/shared/protocol";
+ import { setTimeout as delay } from "node:timers/promises";
+ import { normalizePaste } from "@kiteline/shared/terminal";
+ import { tmux } from "@kiteline/shared/terminal/node";
+ import type { RecorderConfig, TerminalFrame } from "@kiteline/shared/protocol/ipc";
+ import type { Control } from "./control.js";
+ import type { Model } from "./model.js";
+-import type { RecorderShutdown } from "./shutdown.js";
+ 
+ export const webInputBuffer = "kiteline-web-input";
+ export function isMissingInputBuffer(error: unknown) {
+@@ -94,10 +93,10 @@ export class InputQueue {
+   }
+ 
+   constructor(
++    private socket: string,
+     private control: Control,
+     private model: Model,
+     private config: RecorderConfig,
+-    private shutdown: RecorderShutdown,
+     private report: (id: string, frame: TerminalFrame) => void,
+   ) {}
+ 
+@@ -225,7 +224,7 @@ export class InputQueue {
+     try {
+       // load-buffer needs its own stdin; the persistent control client cannot supply it.
+       await tmux(
+-        identity.socket,
++        this.socket,
+         [
+           "load-buffer",
+           "-b",
+@@ -234,6 +233,7 @@ export class InputQueue {
+           ";",
+           "paste-buffer",
+           "-r",
++          "-S",
+           "-d",
+           ...(paste ? ["-p"] : []),
+           "-b",
+@@ -241,15 +241,19 @@ export class InputQueue {
+           "-t",
+           identity.paneId,
+         ],
+-        { input: data, cancelInput: signal, deadline: this.shutdown.commandDeadline() },
++        {
++          input: data,
++          cancelInput: signal,
++          deadline: AbortSignal.timeout(limits.interactionTimeout),
++        },
+       );
+     } catch (error) {
+-      await tmux(identity.socket, ["delete-buffer", "-b", webInputBuffer], {
+-        deadline: this.shutdown.commandDeadline(),
++      await tmux(this.socket, ["delete-buffer", "-b", webInputBuffer], {
++        deadline: AbortSignal.timeout(limits.interactionTimeout),
+       }).catch((cleanupError: unknown) => {
+         if (!isMissingInputBuffer(cleanupError)) {
+           console.error(
+-            `Could not delete input buffer ${webInputBuffer} on ${identity.socket}: ${asError(cleanupError).message}`,
++            `Could not delete input buffer ${webInputBuffer} on ${this.socket}: ${asError(cleanupError).message}`,
+           );
+         }
+       });
+diff --git a/packages/terminal-recorder/src/main.ts b/packages/terminal-recorder/src/main.ts
+index ee68a40..44a66c4 100644
+--- a/packages/terminal-recorder/src/main.ts
++++ b/packages/terminal-recorder/src/main.ts
+@@ -1,407 +1,164 @@
+ import { createWriteStream } from "node:fs";
+ import type { Writable } from "node:stream";
+-import { asError, errorReply, AppError, OperationError } from "@kiteline/shared/protocol";
+-import {
+-  recorderStartupCheckFailed,
+-  type RecorderConfig,
+-  type RecorderMessage,
+-  type RecorderRequest,
+-  type TerminalIdentity,
++import { AppError, asError, errorReply } from "@kiteline/shared/protocol";
++import type {
++  RecorderConfig,
++  RecorderMessage,
++  RecorderRequest,
+ } from "@kiteline/shared/protocol/ipc";
+ import { JsonWriter, readLines } from "@kiteline/shared/protocol/stdio";
+-import { RecordedSession, type SessionCloseReason } from "./session.js";
+-import { RecorderShutdown } from "./shutdown.js";
++import { RecordedSession } from "./session.js";
+ 
+-interface Creation {
+-  sessionId: string;
+-  session?: RecordedSession;
+-  cancelled: boolean;
+-  settled: Promise<void>;
+-  finish: () => void;
+-}
+-
+-async function main(): Promise<void> {
+-  if (process.argv[2] !== "--agent" || !process.argv[3]) {
+-    throw new Error("The terminal recorder is started by kiteline-agent.");
+-  }
+-
+-  const config = JSON.parse(process.argv[3]) as RecorderConfig;
+-
+-  // Node writes to Windows stdout pipes synchronously, blocking stdin EOF and the drain timer.
+-  const output: Writable =
+-    process.platform === "win32"
+-      ? createWriteStream("", { fd: process.stdout.fd, autoClose: false })
+-      : process.stdout;
+-
+-  const writer: JsonWriter = new JsonWriter(output);
+-  const sessions = new Map<string, RecordedSession>();
+-  const creations = new Map<string, Creation>();
+-  const retiring = new Map<string, Promise<void>>();
+-  const shutdown: RecorderShutdown = new RecorderShutdown();
+-  const endRequests: Set<Promise<void>> = new Set();
+-  let outputError: Error | undefined;
++const outputDrainMs = 5_000;
+ 
+-  function retire(session: RecordedSession, reason?: SessionCloseReason): Promise<void> {
+-    const id = session.options.sessionId;
++if (process.argv[2] !== "--agent" || !process.argv[3]) {
++  throw new Error("The terminal recorder is started by kiteline-agent.");
++}
+ 
+-    if (sessions.get(id) === session) {
+-      sessions.delete(id);
+-    }
++const config = JSON.parse(process.argv[3]) as RecorderConfig;
+ 
+-    const previous = retiring.get(id);
++// Node writes to Windows stdout pipes synchronously, blocking stdin EOF and the drain timer.
++const output: Writable =
++  process.platform === "win32"
++    ? createWriteStream("", { fd: process.stdout.fd, autoClose: false })
++    : process.stdout;
+ 
+-    if (previous) {
+-      return previous;
+-    }
+-
+-    const cleanup = session.close(reason).then(() => {
+-      for (const [id, owner] of creations) {
+-        if (owner.session === session) {
+-          creations.delete(id);
+-        }
+-      }
++const writer = new JsonWriter(output);
++const sessions = new Map<string, RecordedSession>();
++let closing = false;
+ 
+-      if (retiring.get(id) === cleanup) {
+-        retiring.delete(id);
+-      }
+-    });
++function emit(message: RecorderMessage, owner?: string): boolean {
++  const accepted = !closing && writer.send(message, owner);
+ 
+-    retiring.set(id, cleanup);
++  // Without an owner there is nobody else to tell; a new recorder can rebuild every screen.
++  if (!accepted && !owner) {
++    void close();
++  }
+ 
+-    void cleanup.catch((error: unknown) => {
+-      console.error(error);
+-      void close();
+-    });
++  return accepted;
++}
+ 
+-    return cleanup;
+-  }
++async function open(message: Extract<RecorderRequest, { type: "open" }>): Promise<void> {
++  sessions.get(message.sessionId)?.close();
++  const session = new RecordedSession(message, config, emit);
+ 
+-  function emit(message: RecorderMessage, owner?: string): boolean {
+-    const accepted = writer.send(message, owner);
++  sessions.set(message.sessionId, session);
+ 
+-    if (!accepted && message.type === "ended") {
+-      console.error(`Could not deliver the terminal end result for ${message.sessionId}`);
+-      process.exitCode = 1;
+-      void close();
+-    } else if (!accepted && !owner) {
+-      void close();
++  void session.closed.then(() => {
++    if (sessions.get(message.sessionId) === session) {
++      sessions.delete(message.sessionId);
+     }
++  });
+ 
+-    return accepted;
+-  }
+-
+-  async function cancelCreation(creation: Creation): Promise<void> {
+-    creation.cancelled = true;
+-    const stopped: Promise<void> | undefined = creation.session && retire(creation.session);
++  await session.start();
++}
+ 
+-    await creation.settled;
+-    await stopped;
++async function perform(message: RecorderRequest): Promise<unknown> {
++  if (message.type === "open") {
++    return open(message);
+   }
+ 
+-  async function startCreation(session: RecordedSession): Promise<TerminalIdentity> {
+-    const { sessionId } = session.options;
+-
+-    try {
+-      return await session.start();
+-    } catch (error) {
+-      if (error instanceof AppError && error.code === recorderStartupCheckFailed) {
+-        try {
+-          await retire(session);
+-        } catch (cleanupError) {
+-          throw new OperationError(
+-            recorderStartupCheckFailed,
+-            `${error.message}; recording cleanup failed: ${asError(cleanupError).message}`,
+-            "unknown",
+-            { sessionId },
+-          );
+-        }
+-      } else if (session.control.spawnedControlClient) {
+-        // A control client can lose its connection after starting the pane.
+-        throw OperationError.from(asError(error), "unknown", { sessionId });
+-      }
+-
+-      throw error;
+-    }
++  if (message.type === "ping") {
++    return;
+   }
+ 
+-  async function request(message: RecorderRequest): Promise<void> {
+-    if (shutdown.started) {
+-      return;
+-    }
+-
+-    // Admission precedes every await, including waiting for an older recording to close.
+-    let creation: Creation | undefined;
+-
+-    if (message.type === "create") {
+-      let finish!: () => void;
++  const session = sessions.get(message.sessionId);
+ 
+-      creation = {
+-        sessionId: message.sessionId,
+-        cancelled: false,
+-        settled: new Promise<void>((resolve) => (finish = resolve)),
+-        finish,
+-      };
+-
+-      creations.set(message.id, creation);
++  if (!session) {
++    if (message.type === "detach" || message.type === "consumed") {
++      return;
+     }
+ 
+-    try {
+-      let result: unknown;
+-
+-      if (message.type === "cancelCreate") {
+-        const creation = creations.get(message.createId);
+-
+-        if (creation) {
+-          if (creation.sessionId !== message.sessionId) {
+-            throw new AppError("conflict", "Creation identity does not match");
+-          }
+-
+-          await cancelCreation(creation);
+-        }
+-
+-        result = {};
+-      } else if (message.type === "create" || message.type === "recover") {
+-        await retiring.get(message.sessionId);
+-        if (shutdown.started || creation?.cancelled) {
+-          throw new AppError("cancelled", "Terminal creation interrupted");
+-        }
+-
+-        const existing = sessions.get(message.sessionId);
+-
+-        if (existing && message.type === "create") {
+-          throw new AppError("conflict", "Session already exists");
+-        }
+-
+-        const session =
+-          existing ??
+-          new RecordedSession(
+-            message,
+-            config,
+-            emit,
+-            () => {
+-              void retire(session);
+-            },
+-            shutdown,
+-          );
+-
+-        sessions.set(message.sessionId, session);
+-        if (creation) {
+-          creation.session = session;
+-        }
+-
+-        // An accepted end waits for the entire startup, including capture and redraw on recovery.
+-        const interruptStartup = (): void => {
+-          session.control.forceClose(
+-            new AppError(
+-              "timeout",
+-              "Terminal recording startup timed out during recorder shutdown",
+-            ),
+-          );
+-        };
+-
+-        shutdown.startupDeadline.addEventListener("abort", interruptStartup);
+-        try {
+-          result = message.type === "create" ? await startCreation(session) : await session.start();
+-        } finally {
+-          shutdown.startupDeadline.removeEventListener("abort", interruptStartup);
+-        }
+-      } else {
+-        const session = sessions.get(message.sessionId);
+-
+-        if (!session) {
+-          if (message.type === "detach" || message.type === "consumed") {
+-            return;
+-          }
+-
+-          if (message.type === "end") {
+-            // The agent can release the socket after this reply, even if create timed out.
+-            const pending: Creation[] = [...creations.values()].filter(
+-              (candidate: Creation): boolean =>
+-                candidate.sessionId === message.sessionId && !candidate.session,
+-            );
+-
+-            await Promise.all(pending.map(cancelCreation));
+-          }
+-
+-          throw new AppError("recording_unavailable", "Terminal recording is unavailable");
+-        }
+-
+-        switch (message.type) {
+-          case "snapshot":
+-            result = await session.observe(() =>
+-              session.model.observe(message.options, message.historyGap),
+-            );
+-
+-            break;
+-          case "wait":
+-            result = await session.observe(() =>
+-              session.model.wait(message.options, message.historyGap, message.deadline),
+-            );
+-
+-            break;
+-          case "session.send":
+-          case "session.resize":
+-            result = await session.input.operation(message);
+-            break;
+-          case "attach":
+-            await session.attach(message.attachmentId, message.history, message.historyGap);
+-            result = {};
+-            break;
+-          case "end":
+-            await session.end();
+-            result = {};
+-            break;
+-          case "redraw":
+-            await session.input.redraw();
+-            result = {};
+-            break;
+-          case "detach":
+-            writer.discard(message.attachmentId);
+-            session.detach(message.attachmentId);
+-
+-            return;
+-          case "consumed":
+-            session.consumed(message.attachmentId, message.bytes);
+-
+-            return;
+-          case "input":
+-            if (session.acceptsInput(message.attachmentId)) {
+-              session.input.input(message.attachmentId, Buffer.from(message.dataBase64, "base64"));
+-            }
+-
+-            return;
+-          case "paste":
+-            if (session.acceptsInput(message.attachmentId)) {
+-              session.input.paste(message.attachmentId, message.text);
+-            }
+-
+-            return;
+-          case "resize":
+-            if (session.acceptsInput(message.attachmentId)) {
+-              session.input.resize(message.attachmentId, message.cols, message.rows);
+-            }
++    throw new AppError("recording_unavailable", "Terminal recording is unavailable");
++  }
+ 
+-            return;
+-          default:
+-            throw new AppError("unsupported", "Unsupported recorder action");
+-        }
++  switch (message.type) {
++    case "snapshot":
++      return session.observe(() => session.model.observe(message.options));
++    case "wait":
++      return session.observe(() => session.model.wait(message.options, message.deadline));
++    case "session.send":
++    case "session.resize":
++      return session.input.operation(message);
++    case "attach":
++      return session.attach(message.attachmentId, message.history);
++    case "end":
++      return session.end();
++    case "redraw":
++      return session.input.redraw();
++    case "detach":
++      writer.discard(message.attachmentId);
++
++      return session.detach(message.attachmentId);
++    case "consumed":
++      return session.consumed(message.attachmentId, message.bytes);
++    case "input":
++    case "paste":
++    case "resize":
++      if (!session.acceptsInput(message.attachmentId)) {
++        return;
+       }
+ 
+-      if ("id" in message) {
+-        emit({ type: "reply", reply: { id: message.id, outcome: "succeeded", result } });
+-      }
+-    } catch (error) {
+-      if ("id" in message) {
+-        emit({ type: "reply", reply: errorReply(message.id, error) });
+-      } else if ("attachmentId" in message) {
+-        emit({
+-          type: "frame",
+-          sessionId: message.sessionId,
+-          attachmentId: message.attachmentId,
+-          frame: { type: "input.error", ...asError(error), outcome: "failed" },
+-        });
+-      }
+-    } finally {
+-      if (creation && message.type === "create") {
+-        creation.finish();
+-        if (!creation.session) {
+-          creations.delete(message.id);
+-        }
++      if (message.type === "input") {
++        session.input.input(message.attachmentId, Buffer.from(message.dataBase64, "base64"));
++      } else if (message.type === "paste") {
++        session.input.paste(message.attachmentId, message.text);
++      } else {
++        session.input.resize(message.attachmentId, message.cols, message.rows);
+       }
+-    }
+   }
++}
+ 
+-  async function close(): Promise<void> {
+-    if (shutdown.started) {
+-      return;
+-    }
+-
+-    shutdown.begin();
+-    for (const creation of creations.values()) {
+-      creation.cancelled = true;
+-    }
+-
+-    // An accepted end can still be reading the exit status and preparing its final screen.
+-    const endings: PromiseSettledResult<void>[] = await Promise.allSettled(endRequests);
+-
+-    const stopping: SessionCloseReason = {
+-      type: "shutdown",
+-      controlDeadline: shutdown.controlDeadline(),
+-    };
+-
+-    const results = await Promise.allSettled(
+-      [
+-        ...new Set([
+-          ...sessions.values(),
+-          ...[...creations.values()].flatMap((creation) =>
+-            creation.session ? [creation.session] : [],
+-          ),
+-        ]),
+-      ].map((session: RecordedSession): Promise<void> => retire(session, stopping)),
+-    );
+-
+-    await Promise.all([...creations.values()].map((creation) => creation.settled));
+-    const cleanup = await Promise.allSettled([...retiring.values()]);
++async function request(message: RecorderRequest): Promise<void> {
++  try {
++    const result = await perform(message);
+ 
+-    for (const result of [...endings, ...results, ...cleanup]) {
+-      if (result.status === "rejected") {
+-        console.error(result.reason);
+-        process.exitCode = 1;
+-      }
++    if ("id" in message) {
++      emit({
++        type: "reply",
++        reply: { id: message.id, outcome: "succeeded", result: result ?? {} },
++      });
+     }
+-
+-    process.stdin.destroy();
+-
+-    try {
+-      if (outputError) {
+-        throw outputError;
+-      }
+-
+-      await writer.drainAndClose(shutdown.outputDrainTimeoutMs());
+-    } catch (error) {
+-      console.error(`Could not deliver terminal recorder output: ${asError(error).message}`);
+-
+-      if (process.platform === "win32") {
+-        // Normal Node shutdown can wait for a blocked file write on a worker thread.
+-        process.kill(process.pid, "SIGKILL");
+-      }
+-
+-      process.exit(1);
++  } catch (error) {
++    if ("id" in message) {
++      emit({ type: "reply", reply: errorReply(message.id, error) });
++    } else if ("attachmentId" in message) {
++      emit({
++        type: "frame",
++        sessionId: message.sessionId,
++        attachmentId: message.attachmentId,
++        frame: { type: "input.error", ...asError(error), outcome: "failed" },
++      });
+     }
+   }
++}
+ 
+-  readLines(
+-    process.stdin,
+-    (line: Buffer): void => {
+-      const message: RecorderRequest = JSON.parse(line.toString());
+-      const handled: Promise<void> = request(message);
+-
+-      if (message.type === "end") {
+-        endRequests.add(handled);
+-
+-        void handled.finally((): void => {
+-          endRequests.delete(handled);
+-        });
+-      }
+-    },
+-    (error) => {
+-      console.error(error.message);
+-      void close();
+-    },
+-  );
++async function close(): Promise<void> {
++  if (closing) {
++    return;
++  }
+ 
+-  process.stdin.on("end", () => void close());
++  closing = true;
++  for (const session of sessions.values()) {
++    session.close();
++  }
+ 
+-  output.on("error", (error: Error): void => {
+-    outputError = error;
+-    writer.close();
+-    void close();
++  await writer.drainAndClose(outputDrainMs).catch((error: unknown) => {
++    console.error(`Could not deliver terminal recorder output: ${asError(error).message}`);
+   });
+ 
+-  process.on("SIGTERM", () => void close());
++  process.exit();
+ }
+ 
+-main().catch((error: unknown) => {
+-  console.error(asError(error).message);
+-  process.exitCode = 1;
+-});
++readLines(
++  process.stdin,
++  (line: Buffer) => void request(JSON.parse(line.toString()) as RecorderRequest),
++  (error) => {
++    console.error(error.message);
++    void close();
++  },
++);
++
++process.stdin.on("end", () => void close());
++output.on("error", () => process.exit(1));
++process.on("SIGTERM", () => void close());
+diff --git a/packages/terminal-recorder/src/model.ts b/packages/terminal-recorder/src/model.ts
+index 7b3987e..afbf1f0 100644
+--- a/packages/terminal-recorder/src/model.ts
++++ b/packages/terminal-recorder/src/model.ts
+@@ -34,6 +34,7 @@ import {
+   initializeTerminalUnicode,
+ } from "@kiteline/shared/terminal";
+ import type { TerminalEvent } from "@kiteline/shared/protocol/ipc";
++import type { CapturedScreen } from "./capture.js";
+ import { limitTerminalNotice, terminalNotice } from "./notice.js";
+ 
+ const { Terminal } = headless;
+@@ -244,6 +245,23 @@ export class Model {
+     this.pendingOutput = batch;
+   }
+ 
++  /** Paint a captured screen without treating it as program output. */
++  restore({ cols, rows, title, data }: CapturedScreen) {
++    this.title = title;
++
++    void this.ordered(async () => {
++      this.terminal.resize(cols, rows);
++      await new Promise<void>((resolve) => this.terminal.write(data, resolve));
++      this.seq++;
++      this.rotate();
++      // The capture starts with a full reset, so open displays can take it as ordinary output.
++      for (const listener of this.listeners) {
++        listener({ type: "resize", cols, rows });
++        listener({ type: "output", data });
++      }
++    }).catch((error: Error) => this.events.fault(error));
++  }
++
+   resize(cols: number, rows: number) {
+     const event: TerminalEvent = { type: "resize", cols, rows };
+     const bytes = eventCost(event);
+@@ -504,7 +522,6 @@ export class Model {
+ 
+   private screen(
+     options: ScreenOptions,
+-    historyGap: boolean,
+     ended?: Pick<TerminalEndedResult, "reason" | "exitCode" | "explicit" | "snapshotError">,
+   ): TerminalScreen {
+     const position = this.position();
+@@ -612,7 +629,6 @@ export class Model {
+       active: active.type,
+       cursor: { x: active.cursorX, y: active.cursorY, visible: terminal.modes.showCursor },
+       screen: [],
+-      historyGap,
+       synchronizedOutput: terminal.modes.synchronizedOutputMode,
+       programStatus: this.programStatus.snapshot(),
+     };
+@@ -663,38 +679,26 @@ export class Model {
+   endResult({
+     exitCode,
+     explicit,
+-    historyGap,
+-    snapshotError,
+-  }: Pick<TerminalEndedResult, "exitCode" | "explicit" | "snapshotError"> & {
+-    historyGap: boolean;
+-  }): TerminalEndedResult {
++  }: Pick<TerminalEndedResult, "exitCode" | "explicit">): TerminalEndedResult {
+     const ended: Pick<TerminalEndedResult, "reason" | "exitCode" | "explicit" | "snapshotError"> = {
+       reason: "ended",
+       exitCode,
+       explicit,
+     };
+ 
+-    if (snapshotError) {
+-      ended.snapshotError = snapshotError;
+-    }
+-
+     try {
+-      return { ...ended, snapshot: this.screen({ attrs: true }, historyGap, ended) };
++      return { ...ended, snapshot: this.screen({ attrs: true }, ended) };
+     } catch (error) {
+       return { ...ended, snapshotError: asError(error) };
+     }
+   }
+ 
+-  observe(
+-    options: ScreenOptions,
+-    historyGap: boolean,
+-  ): Promise<Exclude<SnapshotResult, TerminalEndedResult>> {
+-    return this.ordered(() => ({ ...this.screen(options, historyGap), reason: "full" }));
++  observe(options: ScreenOptions): Promise<Exclude<SnapshotResult, TerminalEndedResult>> {
++    return this.ordered(() => ({ ...this.screen(options), reason: "full" }));
+   }
+ 
+   wait(
+     options: ScreenWait,
+-    historyGap: boolean,
+     deadline: number,
+   ): Promise<Exclude<ScreenWaitResult, TerminalEndedResult>> {
+     return new Promise<Exclude<ScreenWaitResult, TerminalEndedResult>>((resolve, reject) => {
+@@ -770,7 +774,7 @@ export class Model {
+ 
+           if (reason) {
+             cleanup();
+-            const snapshot = this.screen(options, historyGap);
++            const snapshot = this.screen(options);
+ 
+             if (reason === "matched") {
+               resolve({ reason, snapshot, record: matched! });
+diff --git a/packages/terminal-recorder/src/session.ts b/packages/terminal-recorder/src/session.ts
+index 0f5683f..e3d566b 100644
+--- a/packages/terminal-recorder/src/session.ts
++++ b/packages/terminal-recorder/src/session.ts
+@@ -2,23 +2,22 @@ import {
+   AppError,
+   asError,
+   limits,
+-  type KitelineError,
+-  type TerminalNotice,
++  type ProgramStatusRecord,
+   type TerminalEndedResult,
++  type TerminalNotice,
+ } from "@kiteline/shared/protocol";
+ import type {
+-  TerminalSource,
+-  TerminalIdentity,
+   RecorderConfig,
+   RecorderMessage,
+   TerminalFrame,
++  TerminalIdentity,
++  TerminalSource,
+ } from "@kiteline/shared/protocol/ipc";
+-import { killTerminalServer, type PaneLife } from "@kiteline/shared/terminal/node";
++import { killTerminalServer } from "@kiteline/shared/terminal/node";
++import { Attachment } from "./attachment.js";
+ import { Control } from "./control.js";
++import { InputQueue } from "./input.js";
+ import { Model, modelLimits } from "./model.js";
+-import { Attachment } from "./attachment.js";
+-import { InputQueue, isMissingInputBuffer, webInputBuffer } from "./input.js";
+-import { RecorderShutdown } from "./shutdown.js";
+ 
+ interface Display {
+   attachment: Attachment;
+@@ -27,41 +26,37 @@ interface Display {
+   ready: boolean;
+ }
+ 
+-export type SessionCloseReason =
+-  | { type: "retire" }
+-  | { type: "shutdown"; controlDeadline: AbortSignal };
+-
++// The live screen of one terminal. It can be thrown away and rebuilt from tmux at any time.
+ export class RecordedSession {
+   readonly model: Model;
+   readonly control: Control;
+   readonly input: InputQueue;
+   readonly displays = new Map<string, Display>();
+-  private ended = false;
+-  private failed = false;
+-  private starting?: Promise<TerminalIdentity>;
+-  private naturalEnd?: Promise<void>;
+-  private exitCheck?: Promise<Error | undefined>;
+-  private closing?: Promise<void>;
+-  private initialized: boolean;
++  private state: "live" | "ended" | "failed" = "live";
++  private ending = false;
++  private started = false;
++  private saving?: Promise<void>;
++  private statusChanged = false;
++  private finished!: () => void;
++  readonly closed = new Promise<void>((resolve) => (this.finished = resolve));
++
+   constructor(
+     readonly options: TerminalSource,
+     readonly config: RecorderConfig,
+     private emit: (message: RecorderMessage, owner?: string) => boolean,
+-    private release: () => void,
+-    private readonly shutdown: RecorderShutdown = new RecorderShutdown(),
+   ) {
+-    this.initialized = options.type === "create";
++    const { sessionId, historyLines } = options;
+ 
+     this.model = new Model(
+-      { cols: options.cols, rows: options.rows, historyLines: options.historyLines },
++      { cols: 80, rows: 24, historyLines },
+       {
+         fault: (error) => this.fault(error),
+         backlogChanged: () => this.pressure(),
+         notice: (notice) => this.notice(notice),
+         programStatus: (summary) => {
+-          // Current facts use the reliable lane, whose failure closes the recorder.
+-          if (this.initialized && !this.failed) {
+-            this.emit({ type: "program.status", sessionId: options.sessionId, summary });
++          if (this.started) {
++            this.emit({ type: "program.status", sessionId, summary });
++            void this.saveStatus();
+           }
+         },
+       },
+@@ -72,114 +67,81 @@ export class RecordedSession {
+       {
+         output: (data) => this.model.output(data),
+         resize: (cols, rows) => this.model.resize(cols, rows),
+-        restore: (snapshot) => {
+-          this.model.resize(snapshot.cols, snapshot.rows);
+-          this.model.output(Buffer.from(snapshot.data));
+-
+-          // Keep synthetic restore silent and separate it from the next real output batch.
+-          void this.model.ordered(() => {
+-            this.initialized = true;
+-          });
+-        },
+-        dead: (exitCode: number | null): void => {
+-          this.queueNaturalEnd(exitCode);
+-
+-          // A subscription can settle a stalled query before the model drains its last output.
+-          if (this.exitCheck) {
+-            this.control.dispose();
++        restore: (screen) => this.model.restore(screen),
++        dead: (exitCode) => void this.finish(exitCode, false),
++        fault: (error) => {
++          if (!this.ending) {
++            this.fault(error);
+           }
+         },
+-        fault: (error: Error): void => this.reportControlFailure(error),
+       },
+       limits.interactionTimeout,
+     );
+ 
+-    this.input = new InputQueue(
+-      this.control,
+-      this.model,
+-      config,
+-      shutdown,
+-      (id: string, frame: TerminalFrame): void => {
+-        this.frame(id, frame);
+-      },
+-    );
+-  }
+-
+-  start(): Promise<TerminalIdentity> {
+-    return (this.starting ??= this.initialize().catch(async (error: unknown): Promise<never> => {
+-      this.reportControlFailure(error);
+-      // A failed redraw must not overtake an exit queued behind the program's last output.
+-      await (this.naturalEnd ?? this.exitCheck);
+-      throw error;
+-    }));
+-  }
+-
+-  private notice(notice: TerminalNotice): void {
+-    if (!this.initialized || this.ended || this.failed) {
+-      return;
+-    }
+-
+-    try {
+-      if (
+-        !this.emit(
+-          {
+-            type: "notice",
+-            sessionId: this.options.sessionId,
+-            notice,
+-          },
+-          `notice:${this.options.sessionId}`,
+-        )
+-      ) {
+-        console.error(`Terminal report dropped for ${this.options.sessionId}: IPC unavailable`);
+-      }
+-    } catch (error) {
+-      if (!(error instanceof AppError) || error.code !== "limit_exceeded") {
+-        throw error;
+-      }
+-
+-      console.error(`Terminal report dropped for ${this.options.sessionId}: ${error.message}`);
+-    }
++    this.input = new InputQueue(options.socket, this.control, this.model, config, (id, frame) => {
++      this.frame(id, frame);
++    });
+   }
+ 
+-  private async initialize(): Promise<TerminalIdentity> {
++  async start(): Promise<TerminalIdentity> {
+     const identity = await this.control.start();
++    const { savedStatus } = this.control;
+ 
+-    if (!this.initialized) {
+-      await this.control.command(`delete-buffer -b ${webInputBuffer}`).catch((error: unknown) => {
+-        if (!isMissingInputBuffer(error)) {
+-          throw error;
+-        }
+-      });
+-
+-      await this.control.capture();
+-      await this.model.checkpointNow();
+-      if (this.failed || this.ended) {
+-        throw new AppError("recording_unavailable", "Terminal ended or recording interrupted");
++    await this.model.ordered(() => {
++      if (savedStatus) {
++        this.model.programStatus.restore(
++          JSON.parse(Buffer.from(savedStatus, "base64").toString()) as ProgramStatusRecord[],
++        );
+       }
+ 
++      this.started = true;
++
+       this.emit({
+         type: "program.status",
+         sessionId: this.options.sessionId,
+         summary: this.model.programStatus.summary(),
+       });
++    });
+ 
+-      await this.input.redraw();
+-      await this.model.checkpointNow();
+-      if (this.failed && !this.ended) {
+-        throw new AppError("recording_unavailable", "Terminal recording interrupted");
+-      }
++    return identity;
++  }
++
++  // tmux keeps the program's own report, because the program will not repeat it for a new recorder.
++  private async saveStatus(): Promise<void> {
++    this.statusChanged = true;
++    if (this.saving) {
++      return;
+     }
+ 
+-    return identity;
++    while (this.statusChanged && this.state === "live") {
++      this.statusChanged = false;
++      const records = JSON.stringify(this.model.programStatus.snapshot());
++
++      this.saving = this.control
++        .saveStatus(Buffer.from(records).toString("base64"))
++        .catch(() => {});
++
++      await this.saving;
++    }
++
++    this.saving = undefined;
++  }
++
++  private notice(notice: TerminalNotice): void {
++    const { sessionId } = this.options;
++
++    try {
++      this.emit({ type: "notice", sessionId, notice }, `notice:${sessionId}`);
++    } catch (error) {
++      console.error(`Terminal report dropped for ${sessionId}: ${asError(error).message}`);
++    }
+   }
+ 
+   private frame(id: string, frame: TerminalFrame) {
+-    if (frame.type === "ready") {
+-      const display = this.displays.get(id);
++    const display = this.displays.get(id);
+ 
+-      if (display) {
+-        display.ready = true;
+-      }
++    if (frame.type === "ready" && display) {
++      display.ready = true;
+     }
+ 
+     return this.emit(
+@@ -188,11 +150,7 @@ export class RecordedSession {
+     );
+   }
+ 
+-  async attach(id: string, history: "retained" | "screen", historyGap: boolean) {
+-    if (this.ended || this.failed) {
+-      throw new AppError("recording_unavailable", "Terminal recording is unavailable");
+-    }
+-
++  async attach(id: string, history: "retained" | "screen") {
+     if (this.displays.has(id)) {
+       throw new AppError("conflict", "Display is already attached");
+     }
+@@ -214,13 +172,23 @@ export class RecordedSession {
+             )
+           : this.frame(id, piece),
+       () => {
+-        const display = this.displays.get(id);
+-
++        this.displays.get(id)?.unsubscribe?.();
+         this.displays.delete(id);
+-        display?.unsubscribe?.();
+         abort.abort(new AppError("cancelled", "Display closed"));
+         this.input.detach(id);
+-        this.maybeRelease();
++        this.releaseWhenIdle();
++      },
++      () => {
++        void this.model
++          .attach(
++            "retained",
++            limits.interactionTimeout,
++            (snapshot) => attachment.catchUp(snapshot),
++            () => {},
++            abort.signal,
++          )
++          .then((unsubscribe) => unsubscribe())
++          .catch((error: Error) => attachment.fail(error));
+       },
+     );
+ 
+@@ -231,7 +199,7 @@ export class RecordedSession {
+       display.unsubscribe = await this.model.attach(
+         history,
+         limits.interactionTimeout,
+-        (snapshot) => attachment.start(snapshot, this.options.historyLines, historyGap),
++        (snapshot) => attachment.start(snapshot, this.options.historyLines),
+         attachment.output,
+         abort.signal,
+       );
+@@ -245,25 +213,13 @@ export class RecordedSession {
+     }
+   }
+ 
+-  private maybeRelease() {
+-    if (!this.closing && (this.ended || this.failed) && !this.displays.size) {
+-      this.release();
+-    }
+-  }
+-
+   private pressure() {
+-    if (this.ended || this.failed) {
+-      return;
+-    }
+-
+-    const pending = this.model.backlog;
+-
+     const threshold = this.control.paused
+       ? modelLimits.terminalModelLowWaterBytes
+       : modelLimits.terminalModelHighWaterBytes;
+ 
+     // Leave room for the current stdout chunk, which readLines still finishes after pause().
+-    this.control.setPaused(pending >= threshold);
++    this.control.setPaused(this.model.backlog >= threshold);
+   }
+ 
+   detach(id: string) {
+@@ -275,73 +231,38 @@ export class RecordedSession {
+   }
+ 
+   acceptsInput(id: string) {
+-    return !this.ended && !this.failed && this.displays.get(id)?.ready;
++    return this.state === "live" && this.displays.get(id)?.ready;
+   }
+ 
+-  private finish({
+-    exitCode,
+-    explicit,
+-    snapshotError,
+-  }: Pick<TerminalEndedResult, "exitCode" | "explicit" | "snapshotError">): Promise<void> {
++  private finish(exitCode: number | null, explicit: boolean): Promise<void> {
+     return this.model.ordered(() => {
+-      if (this.ended || this.failed) {
++      if (this.state !== "live") {
+         return;
+       }
+ 
++      this.state = "ended";
+       this.model.finishProgramStatus();
+-      this.ended = true;
+-      void this.input.close();
+-      this.control.dispose();
++      const result: TerminalEndedResult = this.model.endResult({ exitCode, explicit });
++
++      this.stop();
+       for (const display of this.displays.values()) {
+         display.attachment.end(exitCode);
+       }
+ 
+-      this.emit(
+-        {
+-          type: "ended",
+-          sessionId: this.options.sessionId,
+-          result: this.initialized
+-            ? this.model.endResult({
+-                exitCode,
+-                explicit,
+-                snapshotError,
+-                historyGap: this.options.type === "recover",
+-              })
+-            : {
+-                reason: "ended",
+-                exitCode,
+-                explicit,
+-                snapshotError: {
+-                  code: "recording_unavailable",
+-                  message: "Terminal ended before its screen could be recovered",
+-                },
+-              },
+-        },
+-        `ended:${this.options.sessionId}`,
+-      );
++      const { sessionId } = this.options;
+ 
+-      void this.model.dispose();
+-      this.maybeRelease();
++      this.emit({ type: "ended", sessionId, result }, `ended:${sessionId}`);
++      this.releaseWhenIdle();
+     });
+   }
+ 
+-  private reportControlFailure(cause: unknown): void {
+-    // A final query reports its own errors. A later disconnect cannot undo a known exit.
+-    if (!this.exitCheck && !this.naturalEnd) {
+-      this.fault(cause);
+-    }
+-  }
+-
+-  private fault(cause: unknown): void {
+-    if (this.ended || this.failed) {
++  private fault(error: Error): void {
++    if (this.state !== "live") {
+       return;
+     }
+ 
+-    const error = cause instanceof Error ? cause : new Error(String(cause));
+-
+-    this.failed = true;
+-    void this.input.close();
+-    this.control.dispose(error);
++    this.state = "failed";
++    this.stop();
+     const fault = new AppError("recording_unavailable", error.message);
+ 
+     for (const display of this.displays.values()) {
+@@ -349,19 +270,26 @@ export class RecordedSession {
+     }
+ 
+     this.emit({ type: "fault", sessionId: this.options.sessionId, error: asError(fault) });
++    this.releaseWhenIdle();
++  }
++
++  private stop(): void {
++    void this.input.close();
++    void this.control.close();
+     void this.model.dispose();
+-    this.maybeRelease();
+   }
+ 
+-  async observe<T>(read: () => Promise<T>): Promise<T | { reason: "ended" }> {
+-    if (this.ended) {
+-      return { reason: "ended" };
++  private releaseWhenIdle(): void {
++    if (this.state !== "live" && !this.displays.size) {
++      this.finished();
+     }
++  }
+ 
++  async observe<T>(read: () => Promise<T>): Promise<T | { reason: "ended" }> {
+     try {
+       return await read();
+     } catch (error) {
+-      if (this.ended) {
++      if (this.state === "ended") {
+         return { reason: "ended" };
+       }
+ 
+@@ -369,135 +297,22 @@ export class RecordedSession {
+     }
+   }
+ 
+-  private checkExitAndCloseControl(
+-    reason: SessionCloseReason | { type: "end" },
+-  ): Promise<Error | undefined> {
+-    if (this.exitCheck) {
+-      return this.exitCheck;
+-    }
+-
+-    const deadline: AbortSignal =
+-      reason.type === "shutdown" ? reason.controlDeadline : this.shutdown.controlDeadline();
+-
+-    const paneId: string | undefined = this.control.paneForExitCheck;
+-
+-    if (reason.type === "retire" || this.naturalEnd || !paneId) {
+-      return this.releaseControl({ deadline });
+-    }
+-
+-    this.exitCheck = this.releaseControl({ deadline, queryPaneId: paneId });
+-
+-    return this.exitCheck;
+-  }
+-
+-  private async releaseControl({
+-    deadline,
+-    queryPaneId,
+-  }: {
+-    deadline: AbortSignal;
+-    queryPaneId?: string;
+-  }): Promise<Error | undefined> {
+-    const interrupt = (): void => {
+-      this.control.forceClose(
+-        new AppError("timeout", "tmux exit check timed out while closing the recording"),
+-      );
+-    };
+-
+-    if (deadline.aborted) {
+-      interrupt();
+-    } else {
+-      deadline.addEventListener("abort", interrupt);
+-    }
+-
+-    let checkError: Error | undefined;
+-
+-    try {
+-      if (queryPaneId) {
+-        this.control.signal.throwIfAborted();
+-        const pane: PaneLife | undefined = await this.control.queryPaneLife(queryPaneId);
+-
+-        if (!pane) {
+-          throw new AppError("io_error", "Could not read the final terminal state from tmux");
+-        }
+-
+-        // The query reply and a disconnect can arrive in one read, in that order.
+-        if (pane.alive) {
+-          this.control.signal.throwIfAborted();
+-        } else {
+-          this.queueNaturalEnd(pane.exitCode);
+-        }
+-      }
+-    } catch (error) {
+-      checkError = error instanceof Error ? error : new Error(String(error));
+-    } finally {
+-      await this.control.close();
+-      deadline.removeEventListener("abort", interrupt);
+-    }
+-
+-    if (this.naturalEnd) {
+-      await this.naturalEnd;
+-
+-      return;
+-    }
+-
+-    return checkError;
+-  }
+-
+-  private queueNaturalEnd(exitCode: number | null): void {
+-    this.naturalEnd ??= this.finish({ exitCode, explicit: false });
+-  }
+-
+   async end(): Promise<void> {
+-    await this.starting?.catch(() => {});
+-    const checkError: Error | undefined = await this.checkExitAndCloseControl({ type: "end" });
+-
+-    try {
+-      const result: Pick<TerminalEndedResult, "exitCode" | "explicit"> = await killTerminalServer(
+-        this.options.socket,
+-        this.shutdown.commandDeadline(),
+-      );
+-
+-      if (this.ended) {
+-        return;
+-      }
++    this.ending = true;
++    // Control replies follow all earlier output, so this leaves nothing behind in tmux.
++    await this.control.command("refresh-client").catch(() => {});
+ 
+-      const snapshotError: KitelineError | undefined = checkError
+-        ? {
+-            code: "recording_unavailable",
+-            message: `Final screen may be incomplete: ${checkError.message}`,
+-          }
+-        : undefined;
++    const { exitCode, explicit } = await killTerminalServer(
++      this.options.socket,
++      AbortSignal.timeout(limits.interactionTimeout),
++    );
+ 
+-      await this.finish({ ...result, snapshotError });
+-    } catch (error) {
+-      this.fault(error);
+-      throw error;
+-    }
++    await this.finish(exitCode, explicit);
+   }
+ 
+-  close(reason: SessionCloseReason = { type: "retire" }): Promise<void> {
+-    if (this.closing) {
+-      return this.closing;
+-    }
+-
+-    this.closing = (async (): Promise<void> => {
+-      const input: Promise<void> = this.input.close();
+-      const checkError: Error | undefined = await this.checkExitAndCloseControl(reason);
+-
+-      if (checkError) {
+-        this.fault(checkError);
+-      }
+-
+-      this.failed = true;
+-      await this.starting?.catch(() => {});
+-
+-      for (const display of this.displays.values()) {
+-        display.attachment.close();
+-      }
+-
+-      await Promise.all([input, this.model.dispose()]);
+-    })();
+-
+-    return this.closing;
++  close(): void {
++    this.state = "failed";
++    this.stop();
++    this.finished();
+   }
+ }
+diff --git a/packages/terminal-recorder/src/shutdown.ts b/packages/terminal-recorder/src/shutdown.ts
+deleted file mode 100644
+index ae5b322..0000000
+diff --git a/packages/web/src/devices/workspace-status.ts b/packages/web/src/devices/workspace-status.ts
+index a3b44cc..38e8395 100644
+--- a/packages/web/src/devices/workspace-status.ts
++++ b/packages/web/src/devices/workspace-status.ts
+@@ -276,8 +276,7 @@ export class DeviceSessionState implements SessionReadPrerequisite {
+     return this.sessions.some(
+       (session) =>
+         session.workspaceId === workspaceId &&
+-        session.id === sessionId &&
+-        session.webStatus === "available",
++        session.id === sessionId,
+     );
+   }
+ 
+@@ -543,7 +542,7 @@ export function workspaceStatuses(
+           sessionId: session.id,
+           name: session.name,
+           summary: session.programStatus,
+-          current: !stale && session.webStatus === "available",
++          current: !stale,
+           report,
+           read: list?.read,
+         });
+diff --git a/packages/web/src/i18n/en.ts b/packages/web/src/i18n/en.ts
+index adfc27d..0ffeb91 100644
+--- a/packages/web/src/i18n/en.ts
++++ b/packages/web/src/i18n/en.ts
+@@ -466,10 +466,7 @@ export const en = {
+     new: "New terminal",
+     selectSession: "Select terminal session",
+     display: "Terminal display",
+-    historyGap: "Some terminal history is missing",
+     historyLimited: "Older history was reduced",
+-    recovering: "Recovering",
+-    recover: "Recover terminal",
+     reconnect: "Reconnect",
+     screenOnlyHint: "Omit older scrollback from this display only",
+     screenOnly: "Retry with less history",
+@@ -543,7 +540,6 @@ export const en = {
+     settingsNamed: "Terminal settings · {{name}}",
+     endConfirm: "End {{name}} and its tasks?",
+     endedCode: "Ended (exit code {{code}})",
+-    historyGapLimited: "Some history is missing and older history was reduced",
+     inputLabel: "Terminal input",
+     enterFocus: "Focus terminal",
+     exitFocus: "Exit focus",
+diff --git a/packages/web/src/i18n/zh-CN.ts b/packages/web/src/i18n/zh-CN.ts
+index 187ccd9..69346b1 100644
+--- a/packages/web/src/i18n/zh-CN.ts
++++ b/packages/web/src/i18n/zh-CN.ts
+@@ -462,10 +462,7 @@ export const zhCN = {
+     new: "新建终端",
+     selectSession: "选择终端会话",
+     display: "终端显示",
+-    historyGap: "历史存在缺口",
+     historyLimited: "已减少较早历史",
+-    recovering: "正在恢复",
+-    recover: "恢复终端",
+     reconnect: "重新连接",
+     screenOnlyHint: "仅本次显示省略较早滚屏",
+     screenOnly: "减少历史后重试",
+@@ -538,7 +535,6 @@ export const zhCN = {
+     settingsNamed: "终端设置 · {{name}}",
+     endConfirm: "结束 {{name}} 及其中的任务？",
+     endedCode: "已结束（退出码 {{code}}）",
+-    historyGapLimited: "历史存在缺口；已减少较早历史",
+     inputLabel: "终端输入",
+     enterFocus: "专注终端",
+     exitFocus: "退出专注",
+diff --git a/packages/web/src/terminal/display.ts b/packages/web/src/terminal/display.ts
+index faf1aea..47e8534 100644
+--- a/packages/web/src/terminal/display.ts
++++ b/packages/web/src/terminal/display.ts
+@@ -38,7 +38,6 @@ export interface DisplayState {
+   /** Ended because a session list no longer has it, not because an end frame arrived. */
+   missing?: boolean;
+   historyLimited?: boolean;
+-  historyGap?: boolean;
+ }
+ export interface TerminalTarget {
+   deviceId: string;
+@@ -401,7 +400,6 @@ export class TerminalDisplay {
+ 
+         this.change({
+           status: "connecting",
+-          historyGap: !!frame.historyGap,
+           historyLimited: !!frame.historyLimited,
+         });
+ 
+diff --git a/packages/web/src/terminal/reconnection.ts b/packages/web/src/terminal/reconnection.ts
+index 3d8b89b..2986bec 100644
+--- a/packages/web/src/terminal/reconnection.ts
++++ b/packages/web/src/terminal/reconnection.ts
+@@ -25,6 +25,11 @@ export function automaticHistory(state: DisplayState): "retained" | "screen" | u
+     return;
+   }
+ 
++  // The terminal itself kept running, so its recording comes back by itself.
++  if (state.error.code === "recording_unavailable") {
++    return "retained";
++  }
++
+   if (state.error.code !== "limit_exceeded") {
+     return;
+   }
+diff --git a/packages/web/src/terminal/terminal-notice.tsx b/packages/web/src/terminal/terminal-notice.tsx
+index 74ac2b3..775d1ae 100644
+--- a/packages/web/src/terminal/terminal-notice.tsx
++++ b/packages/web/src/terminal/terminal-notice.tsx
+@@ -16,9 +16,7 @@ export function TerminalNotice({
+   endResult,
+   deviceId,
+   notice,
+-  recovering,
+   compatible,
+-  onRecover,
+   onRestore,
+   onClose,
+   onDismiss,
+@@ -27,9 +25,7 @@ export function TerminalNotice({
+   endResult?: EndResultCheck;
+   deviceId: string;
+   notice: unknown;
+-  recovering: boolean;
+   compatible: boolean;
+-  onRecover(): Promise<void>;
+   onRestore(history: "retained" | "screen"): void;
+   onClose(): void;
+   onDismiss(): void;
+@@ -70,7 +66,6 @@ export function TerminalNotice({
+     state.status === "ready" &&
+     !state.error &&
+     !state.notice &&
+-    !state.historyGap &&
+     !state.historyLimited &&
+     !notice
+   ) {
+@@ -111,24 +106,10 @@ export function TerminalNotice({
+     message = t(($) => $.terminal[state.notice!]);
+   } else if (state.status === "connecting") {
+     message = t(($) => $.common.connecting);
+-  } else if (state.historyGap && state.historyLimited) {
+-    message = t(($) => $.terminal.historyGapLimited);
+-  } else if (state.historyGap) {
+-    message = t(($) => $.terminal.historyGap);
+   } else if (state.historyLimited) {
+     message = t(($) => $.terminal.historyLimited);
+   }
+ 
+-  function recoveryLabel(): string {
+-    if (recovering) {
+-      return t(($) => $.terminal.recovering);
+-    }
+-
+-    return code === "recording_unavailable"
+-      ? t(($) => $.terminal.recover)
+-      : t(($) => $.terminal.reconnect);
+-  }
+-
+   return (
+     <div
+       className="terminal-notice flex flex-wrap items-start gap-2 px-3 py-1 text-xs"
+@@ -147,18 +128,16 @@ export function TerminalNotice({
+         <>
+           <Button
+             variant="ghost"
+-            disabled={recovering || !compatible}
+-            onClick={() =>
+-              code === "recording_unavailable" ? void onRecover() : onRestore("retained")
+-            }
++            disabled={!compatible}
++            onClick={() => onRestore("retained")}
+           >
+             <RefreshCw />
+-            {recoveryLabel()}
++            {t(($) => $.terminal.reconnect)}
+           </Button>
+           {screenRetry && (
+             <Button
+               variant="ghost"
+-              disabled={recovering || !compatible}
++              disabled={!compatible}
+               onClick={() => onRestore("screen")}
+               title={t(($) => $.terminal.screenOnlyHint)}
+             >
+diff --git a/packages/web/src/terminal/terminal-view.tsx b/packages/web/src/terminal/terminal-view.tsx
+index c973197..488a04b 100644
+--- a/packages/web/src/terminal/terminal-view.tsx
++++ b/packages/web/src/terminal/terminal-view.tsx
+@@ -235,7 +235,6 @@ export function TerminalView({
+   );
+ 
+   useEffect(() => () => onCapabilities(sessionId, undefined), [onCapabilities, sessionId]);
+-  const [recovering, setRecovering] = useState(false);
+   const operations = useRef(new AbortController());
+ 
+   useEffect(() => {
+@@ -292,47 +291,6 @@ export function TerminalView({
+     },
+   }));
+ 
+-  async function recover(): Promise<void> {
+-    const signal = operations.current.signal;
+-    const display = screens.current?.display;
+-
+-    onRequestFocus();
+-    setRecovering(true);
+-    try {
+-      let session = await rpc(deviceId, "sessions.recover", { workspaceId, sessionId }, signal);
+-
+-      while (!signal.aborted && session.webStatus === "recovering") {
+-        await new Promise((resolve) => setTimeout(resolve, 500));
+-        const result = await rpc(deviceId, "sessions.list", { workspaceId }, signal);
+-        const current = result.sessions.find((value) => value.id === sessionId);
+-
+-        if (!current) {
+-          throw new ApiError("not_found", "Terminal session is no longer registered");
+-        }
+-
+-        session = current;
+-      }
+-
+-      if (signal.aborted || screens.current?.display !== display) {
+-        return;
+-      }
+-
+-      if (session.webStatus !== "available") {
+-        throw new Error(session.webReason ?? "Terminal recovery failed");
+-      }
+-
+-      redisplay();
+-    } catch (error) {
+-      if (!signal.aborted && screens.current?.display === display) {
+-        setNotice(error);
+-      }
+-    } finally {
+-      if (!signal.aborted) {
+-        setRecovering(false);
+-      }
+-    }
+-  }
+-
+   async function redraw(): Promise<void> {
+     const signal = operations.current.signal;
+ 
+@@ -547,9 +505,7 @@ export function TerminalView({
+           state={state}
+           endResult={snapshot.endResult}
+           notice={notice}
+-          recovering={recovering}
+           compatible={compatible}
+-          onRecover={recover}
+           onRestore={(scope) => {
+             onRequestFocus();
+             redisplay(scope);

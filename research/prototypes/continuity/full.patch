@@ -1,0 +1,686 @@
+diff --git a/packages/agent/src/terminal/sessions.ts b/packages/agent/src/terminal/sessions.ts
+index 7247c8a..c4ef8a7 100644
+--- a/packages/agent/src/terminal/sessions.ts
++++ b/packages/agent/src/terminal/sessions.ts
+@@ -1,9 +1,9 @@
+ import { agentLimits } from "../limits.js";
+ import { recorderStartupCheckFailed } from "@kiteline/shared/protocol/ipc";
+-import { randomBytes } from "node:crypto";
+-import { access, readdir, rm } from "node:fs/promises";
++import { createHash, randomBytes } from "node:crypto";
++import { access, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+ import { atomicJson, readJson } from "@kiteline/shared/node/files";
+-import { constants, lstatSync, mkdirSync, type Stats } from "node:fs";
++import { constants, lstatSync, mkdirSync, symlinkSync, type Stats } from "node:fs";
+ import { dirname, join } from "node:path";
+ import { setTimeout as delay } from "node:timers/promises";
+ import {
+@@ -42,9 +42,11 @@ import {
+   readPaneLife,
+   sessionFiles,
+   tmux,
++  tmuxBinary,
+   tmuxServerMissing,
+ } from "@kiteline/shared/terminal/node";
+ import { startTerminalServer } from "@kiteline/shared/terminal/windows";
++import type { ProgramResume } from "@kiteline/shared/protocol/program-resume";
+ import type { AgentConfig } from "../config.js";
+ import type { MetadataStore } from "../metadata.js";
+ import { Recorder, type Creation, type ReplyObserver } from "./recorder.js";
+@@ -55,13 +57,27 @@ const tmuxClientExitGraceMs: number = 250;
+ 
+ // Everything a later agent needs to own a running terminal again. The tmux server is the
+ // authority on whether it still runs; this file only names it.
++async function pathExists(path: string): Promise<boolean> {
++  return access(path).then(
++    () => true,
++    () => false,
++  );
++}
++
++const endedRecordGraceMilliseconds = 30_000;
++
+ interface SessionRecord {
+   format: 1;
++  resumeToken: string;
++  resume?: ProgramResume;
+   session: Pick<Session, "id" | "workspaceId" | "name" | "createdAt" | "historyLines">;
+ }
+ 
+ interface Managed {
+   session: Session;
++  resumeToken: string;
++  resume?: ProgramResume;
++  ownerMissing?: boolean;
+   saved?: Promise<void>;
+   socket: string;
+   creation?: Promise<Session>;
+@@ -222,6 +238,7 @@ export class Sessions {
+   private records = new Map<string, Managed>();
+   private ended = new Map<string, { workspaceId: string; result: TerminalEndedResult }>();
+   private jobs = new Set<Promise<unknown>>();
++  private keptTmux?: string;
+   private readonly directoryRemovals = new Set<Promise<void>>();
+   private closing = false;
+   // The prototype keeps terminals across every ordinary stop.
+@@ -257,21 +274,51 @@ export class Sessions {
+     );
+ 
+     this.lifeTimer = setInterval(() => {
++      this.checkResumeOwners();
+       void this.track(this.checkUnavailable()).catch(console.error);
+     }, 2000);
+ 
+     this.lifeTimer.unref();
+   }
+ 
++  // An upgrade may replace or remove the installed tmux while its terminals keep running.
++  private async keepTmux(): Promise<void> {
++    const binary = await readFile(tmuxBinary);
++    const hash = createHash("sha256").update(binary).digest("hex").slice(0, 16);
++    const kept = join(this.config.dataDir, "tmux", hash);
++
++    if (!(await pathExists(kept))) {
++      await mkdir(dirname(kept), { recursive: true, mode: 0o700 });
++      await writeFile(`${kept}.new`, binary, { mode: 0o700 });
++      await rename(`${kept}.new`, kept);
++    }
++
++    this.keptTmux = kept;
++  }
++
++  private createDirectory(socket: string): void {
++    mkdirSync(dirname(socket), { mode: 0o700 });
++    if (this.keptTmux) {
++      symlinkSync(this.keptTmux, join(dirname(socket), "tmux"));
++    }
++  }
++
++  // Kept with the device's data: the run directory may be cleared at boot.
++  private recordPath(id: string): string {
++    return join(this.config.dataDir, "terminals", `${id}.json`);
++  }
++
+   private save(item: Managed): Promise<void> {
+     const { id, workspaceId, name, createdAt, historyLines } = item.session;
+ 
+     const record: SessionRecord = {
+       format: 1,
++      resumeToken: item.resumeToken,
++      resume: item.resume,
+       session: { id, workspaceId, name, createdAt, historyLines },
+     };
+ 
+-    const path = sessionFiles(dirname(item.socket)).record;
++    const path = this.recordPath(id);
+ 
+     return (item.saved = (item.saved ?? Promise.resolve())
+       .then(() => atomicJson(path, record))
+@@ -282,24 +329,44 @@ export class Sessions {
+       }));
+   }
+ 
++  // At shutdown a program may die just before this agent does. It did not withdraw its report, so
++  // hold on to the record until it is clear that the device kept running.
++  private async forget(item: Managed): Promise<void> {
++    const path = this.recordPath(item.session.id);
++
++    await item.saved;
++    if (!item.resume || item.ending) {
++      await rm(path, { force: true });
++
++      return;
++    }
++
++    setTimeout(() => void rm(path, { force: true }), endedRecordGraceMilliseconds).unref();
++  }
++
+   // Takes over terminals a previous agent left running on this run directory.
+   async adopt(): Promise<void> {
+     if (process.platform === "win32") {
+       return;
+     }
+ 
+-    const names = await readdir(this.config.runDir).catch((): string[] => []);
++    await this.keepTmux();
++    const records = join(this.config.dataDir, "terminals");
++
++    mkdirSync(records, { recursive: true, mode: 0o700 });
+ 
+     await Promise.all(
+-      names
+-        .filter((name) => /^[0-9a-f]{16}$/.test(name))
+-        .map((name) => this.adoptOne(name).catch((error: unknown) => console.error(error))),
++      (await readdir(records))
++        .map((name) => /^([0-9a-f]{16})\.json$/.exec(name)?.[1])
++        .filter((id) => id !== undefined)
++        .map((id) => this.adoptOne(id).catch((error: unknown) => console.error(error))),
+     );
+   }
+ 
+   private async adoptOne(id: string): Promise<void> {
+     const files = sessionFiles(join(this.config.runDir, id));
+-    const record = (await readJson(files.record).catch(() => undefined)) as
++
++    const record = (await readJson(this.recordPath(id)).catch(() => undefined)) as
+       | SessionRecord
+       | undefined;
+ 
+@@ -312,6 +379,8 @@ export class Sessions {
+     const settled = new Promise<TerminalEndedResult>((resolve) => (resolveEnd = resolve));
+ 
+     const item: Managed = {
++      resumeToken: record.resumeToken,
++      resume: record.resume,
+       program: { status: "awaiting-end", settled, resolve: resolveEnd },
+       paneStartup: { kind: "possibly-started" },
+       recordingInterrupted: new AbortController(),
+@@ -324,11 +393,18 @@ export class Sessions {
+       socket: files.socket,
+     };
+ 
+-    const facts = await this.refreshPaneFacts(item);
++    const facts: TerminalFacts = (await pathExists(files.socket))
++      ? await this.refreshPaneFacts(item)
++      : { kind: "missing" };
+ 
+     if (facts.kind === "missing") {
+-      // The device restarted: nothing is left to take over.
++      // The device restarted: only a program that said how to resume it can come back.
+       await rm(dirname(files.socket), { recursive: true, force: true });
++      if (record.resume) {
++        await this.resumeProgram(item, record.resume);
++      } else {
++        await rm(this.recordPath(id), { force: true });
++      }
+ 
+       return;
+     }
+@@ -345,6 +421,78 @@ export class Sessions {
+     await item.recovery;
+   }
+ 
++  // A recorder that was killed leaves its control client attached with output nobody will read, and
++  // that client keeps the program blocked. Ordinary clients belong to people and stay.
++  private async releaseOrphanedRecordings(item: Managed): Promise<void> {
++    const deadline = AbortSignal.timeout(this.config.limits.rpcTimeout);
++    const list = () =>
++      tmux(item.socket, ["list-clients", "-F", "#{client_pid} #{client_control_mode}"], { deadline });
++
++    const orphans = (await list())
++      .split("\n")
++      .map((line) => /^(\d+) 1$/.exec(line.trim())?.[1])
++      .filter((pid) => pid !== undefined);
++
++    for (const pid of orphans) {
++      try {
++        process.kill(Number(pid), "SIGTERM");
++      } catch {
++        // Already gone.
++      }
++    }
++
++    while (orphans.length > 0 && /^\d+ 1$/m.test(await list())) {
++      await delay(20, undefined, { signal: deadline });
++    }
++  }
++
++  // Starts a new terminal under the old identity, so addresses and layouts keep pointing at it.
++  private async resumeProgram(item: Managed, resume: ProgramResume): Promise<void> {
++    const { id, workspaceId, historyLines } = item.session;
++
++    this.createDirectory(item.socket);
++    item.resumeToken = randomBytes(24).toString("base64url");
++    item.resume = undefined;
++    item.paneStartup = { kind: "not-started" };
++    item.session.state = "starting";
++    this.records.set(id, item);
++
++    await this.startCreation(item, {
++      sessionId: id,
++      workspaceId,
++      socket: item.socket,
++      workspacePath: resume.cwd ?? this.metadata.workspace(workspaceId).path,
++      shell: this.config.shell,
++      resumeArgv: resume.argv,
++      resumeToken: item.resumeToken,
++      cols: agentLimits.terminalInitialCols,
++      rows: agentLimits.terminalInitialRows,
++      historyLines,
++    });
++  }
++
++  // A program that crashed cannot withdraw its own report.
++  private checkResumeOwners(): void {
++    for (const item of this.records.values()) {
++      if (!item.resume) {
++        continue;
++      }
++
++      try {
++        process.kill(item.resume.pid, 0);
++        item.ownerMissing = false;
++      } catch {
++        if (item.ownerMissing) {
++          item.resume = undefined;
++          void this.save(item);
++        }
++
++        // At shutdown programs exit moments before their terminal; look twice.
++        item.ownerMissing = true;
++      }
++    }
++  }
++
+   list(workspaceId?: string) {
+     return {
+       sessions: [...this.records.values()]
+@@ -777,7 +925,7 @@ export class Sessions {
+ 
+         try {
+           // Directory ownership and registration share the synchronous workspace boundary.
+-          mkdirSync(dirname(socket), { mode: 0o700 });
++          this.createDirectory(socket);
+         } catch (error) {
+           if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+             continue;
+@@ -789,7 +937,10 @@ export class Sessions {
+         let resolveEnd!: (result: TerminalEndedResult) => void;
+         const settled = new Promise<TerminalEndedResult>((resolve) => (resolveEnd = resolve));
+ 
++        const resumeToken = randomBytes(24).toString("base64url");
++
+         const item: Managed = {
++          resumeToken,
+           program: { status: "awaiting-end", settled, resolve: resolveEnd },
+           paneStartup: { kind: "not-started" },
+           recordingInterrupted: new AbortController(),
+@@ -817,6 +968,7 @@ export class Sessions {
+             workspacePath: workspace.path,
+             shell: this.config.shell,
+             command: command ?? shortcut?.command,
++            resumeToken,
+             cols: agentLimits.terminalInitialCols,
+             rows: agentLimits.terminalInitialRows,
+             historyLines: item.session.historyLines,
+@@ -1066,10 +1218,13 @@ export class Sessions {
+             return;
+           }
+ 
++          await this.releaseOrphanedRecordings(item);
++
+           await this.recorder.request(
+             {
+               type: "recover",
+               sessionId: id,
++              resumeToken: item.resumeToken,
+               ...facts.identity,
+               cols: facts.cols,
+               rows: facts.rows,
+@@ -1140,6 +1295,18 @@ export class Sessions {
+   }
+ 
+   private message(message: RecorderMessage): void {
++    if (message.type === "program.resume") {
++      const item = this.records.get(message.sessionId);
++
++      if (item && (message.resume || item.resume?.pid === message.pid)) {
++        item.resume = message.resume;
++        item.ownerMissing = false;
++        void this.save(item);
++      }
++
++      return;
++    }
++
+     if (message.type === "program.status" || message.type === "notice") {
+       const item = this.records.get(message.sessionId);
+ 
+@@ -1410,7 +1577,11 @@ export class Sessions {
+     }
+ 
+     this.events.changed(item.session.workspaceId);
+-    const removal: Promise<void> = rm(dirname(item.socket), { recursive: true, force: true });
++    const directory = dirname(item.socket);
++
++    const removal: Promise<void> = this.forget(item).then(() =>
++      rm(directory, { recursive: true, force: true }),
++    );
+ 
+     this.directoryRemovals.add(removal);
+     try {
+diff --git a/packages/agent/src/terminal/tty.ts b/packages/agent/src/terminal/tty.ts
+index 0d4fe87..e89227f 100644
+--- a/packages/agent/src/terminal/tty.ts
++++ b/packages/agent/src/terminal/tty.ts
+@@ -8,6 +8,7 @@ import {
+   ptyBridgeBinary,
+   tmuxAttachArgs,
+   tmuxBinary,
++  tmuxFor,
+   tmuxEnvironment,
+ } from "@kiteline/shared/terminal/node";
+ 
+@@ -40,7 +41,7 @@ export class TtyBridge {
+       String(options.rows),
+       String(limits.dataChunkBytes),
+       String(limits.terminalPendingBytes),
+-      process.platform === "win32" ? msysPath(tmuxBinary) : tmuxBinary,
++      process.platform === "win32" ? msysPath(tmuxBinary) : tmuxFor(socket),
+       ...tmuxAttachArgs(socket),
+     ];
+ 
+diff --git a/packages/shared/package.json b/packages/shared/package.json
+index cb6e9fb..ba96ae6 100644
+--- a/packages/shared/package.json
++++ b/packages/shared/package.json
+@@ -18,6 +18,7 @@
+     "./protocol/file-stream": "./dist/protocol/file-stream.js",
+     "./protocol/http-stream": "./dist/protocol/http-stream.js",
+     "./protocol/text": "./dist/protocol/text.js",
++    "./protocol/program-resume": "./dist/protocol/program-resume.js",
+     "./terminal": "./dist/terminal/index.js",
+     "./terminal/node": "./dist/terminal/node.js",
+     "./terminal/windows": "./dist/terminal/windows.js",
+diff --git a/packages/shared/src/protocol/ipc.ts b/packages/shared/src/protocol/ipc.ts
+index b305c1c..afe754e 100644
+--- a/packages/shared/src/protocol/ipc.ts
++++ b/packages/shared/src/protocol/ipc.ts
+@@ -1,3 +1,4 @@
++import type { ProgramResume } from "./program-resume.js";
+ import type {
+   ScreenOptions,
+   ScreenWait,
+@@ -40,12 +41,17 @@ export interface CreateTerminal {
+   workspacePath: string;
+   shell: string;
+   command?: string;
++  // Authenticates OSC 7577 reports from programs in this pane.
++  resumeToken: string;
++  // Starts this program again, then leaves its user in the shell.
++  resumeArgv?: string[];
+   cols: number;
+   rows: number;
+   historyLines: number;
+ }
+ export interface RecoverTerminal extends TerminalIdentity {
+   sessionId: string;
++  resumeToken: string;
+   cols: number;
+   rows: number;
+   historyLines: number;
+@@ -115,6 +121,7 @@ export type RecorderRequest =
+ export type RecorderMessage =
+   | { type: "reply"; reply: Reply }
+   | { type: "program.status"; sessionId: string; summary: ProgramStatusSummary }
++  | { type: "program.resume"; sessionId: string; pid: number; resume?: ProgramResume }
+   | { type: "notice"; sessionId: string; notice: TerminalNotice }
+   | { type: "frame"; sessionId: string; attachmentId: string; frame: TerminalFrame }
+   | { type: "bytes"; sessionId: string; attachmentId: string; dataBase64: string }
+diff --git a/packages/shared/src/terminal/index.ts b/packages/shared/src/terminal/index.ts
+index 4d4e1dd..2f4a687 100644
+--- a/packages/shared/src/terminal/index.ts
++++ b/packages/shared/src/terminal/index.ts
+@@ -35,7 +35,10 @@ interface TerminalCore {
+     deleteLines(params: CsiParameters): boolean;
+     repeatPrecedingCharacter(params: CsiParameters): boolean;
+   };
+-  coreService: { triggerDataEvent(data: string, wasUserInput?: boolean): void };
++  coreService: {
++    triggerDataEvent(data: string, wasUserInput?: boolean): void;
++    kittyKeyboard: { flags: number };
++  };
+   mouseStateService: { activeEncoding: string; activeProtocol: string };
+ }
+ 
+@@ -59,7 +62,7 @@ export function terminalOptions(historyLines: number) {
+   return {
+     allowProposedApi: true,
+     scrollback: historyLines,
+-    vtExtensions: { win32InputMode: false, kittyKeyboard: false },
++    vtExtensions: { win32InputMode: false, kittyKeyboard: true },
+   };
+ }
+ 
+@@ -141,6 +144,12 @@ export function atGround(terminal: object) {
+   return core(terminal)._inputHandler._parser.currentState === 0;
+ }
+ 
++export function keyboardVT(terminal: object) {
++  const { flags } = core(terminal).coreService.kittyKeyboard;
++
++  return flags ? `\x1b[>${flags}u` : "";
++}
++
+ export function mouseEncodingVT(terminal: object) {
+   const encoding = core(terminal).mouseStateService.activeEncoding;
+ 
+diff --git a/packages/shared/src/terminal/node.ts b/packages/shared/src/terminal/node.ts
+index c2be76b..9899686 100644
+--- a/packages/shared/src/terminal/node.ts
++++ b/packages/shared/src/terminal/node.ts
+@@ -1,5 +1,5 @@
+ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+-import { readFileSync } from "node:fs";
++import { existsSync, readFileSync } from "node:fs";
+ import { writeFile } from "node:fs/promises";
+ import { dirname, join, resolve } from "node:path";
+ import { finished } from "node:stream/promises";
+@@ -16,6 +16,14 @@ export const tmuxBinary =
+   process.platform === "win32"
+     ? resolve(msysDirectory, "usr/bin/tmux.exe")
+     : resolve(nativeDirectory, "bin/tmux");
++
++/** A terminal keeps the tmux it started with: another version may not be able to attach to it. */
++export function tmuxFor(socket: string): string {
++  const own = join(dirname(socket), "tmux");
++
++  return existsSync(own) ? own : tmuxBinary;
++}
++
+ export const ptyBridgeBinary =
+   process.platform === "win32"
+     ? resolve(msysDirectory, "usr/bin/pty-bridge.exe")
+@@ -86,9 +94,10 @@ type TerminalIdentityEnvironmentName =
+   (typeof terminalIdentityEnvironmentNames)[keyof typeof terminalIdentityEnvironmentNames];
+ 
+ export function terminalIdentityEnvironment(
+-  options: Pick<CreateTerminal, "workspaceId" | "sessionId">,
+-): Record<TerminalIdentityEnvironmentName, string> {
++  options: Pick<CreateTerminal, "workspaceId" | "sessionId" | "resumeToken">,
++): Record<TerminalIdentityEnvironmentName | "OSC7577_TOKEN", string> {
+   return {
++    OSC7577_TOKEN: options.resumeToken,
+     [terminalIdentityEnvironmentNames.workspaceId]: options.workspaceId,
+     [terminalIdentityEnvironmentNames.sessionId]: options.sessionId,
+   };
+@@ -123,6 +132,7 @@ export function tmuxEnvironment() {
+ 
+   const environment: NodeJS.ProcessEnv = {
+     ...process.env,
++    COLORTERM: "truecolor",
+     TERMINFO_DIRS:
+       [
+         terminfoDirectory,
+@@ -143,7 +153,8 @@ export function terminalPreset(options: CreateTerminal) {
+     ...(process.platform === "win32" ? ["set -g default-shell /usr/bin/bash"] : []),
+     "set -g status off",
+     "set -g window-size latest",
+-    "set -g default-terminal tmux-256color",
++    "set -g default-terminal xterm-256color",
++    "set -g focus-events on",
+     `set -g history-limit ${options.historyLines}`,
+     `set -g default-size ${options.cols}x${options.rows}`,
+     "set -g remain-on-exit on",
+@@ -257,7 +268,7 @@ export async function tmux(
+       env: tmuxEnvironment(),
+     });
+   } else {
+-    child = spawn(tmuxBinary, ["-S", socket, ...args], {
++    child = spawn(tmuxFor(socket), ["-S", socket, ...args], {
+       env: { ...tmuxEnvironment(), LC_ALL: "C.UTF-8" },
+       stdio: "pipe",
+       signal,
+diff --git a/packages/terminal-recorder/src/control.ts b/packages/terminal-recorder/src/control.ts
+index 3cd7e09..bdc460f 100644
+--- a/packages/terminal-recorder/src/control.ts
++++ b/packages/terminal-recorder/src/control.ts
+@@ -20,6 +20,7 @@ import {
+   shellWords,
+   terminalIdentityEnvironment,
+   tmuxBinary,
++  tmuxFor,
+   tmuxEnvironment,
+   tmuxSession,
+   type PaneLife,
+@@ -298,7 +299,9 @@ export class Control {
+     let shell: string[] = [];
+ 
+     if (o.type === "create") {
+-      if (o.command === undefined) {
++      if (o.resumeArgv) {
++        shell = [o.shell, "-lc", '"$@"; exec "$0" -l', o.shell, ...o.resumeArgv];
++      } else if (o.command === undefined) {
+         shell = [o.shell, "-l"];
+       } else {
+         shell = [o.shell, "-lc", o.command];
+@@ -313,7 +316,8 @@ export class Control {
+       pane = [
+         "/bin/sh",
+         "-c",
+-        `{ echo ${linuxPaneOomScoreAdjustment} > /proc/self/oom_score_adj; } 2>/dev/null; exec "$@"`,
++        `{ echo ${linuxPaneOomScoreAdjustment} > /proc/self/oom_score_adj; } 2>/dev/null; ` +
++          `unset TMUX TMUX_PANE; export TERM_PROGRAM=kiteline; exec "$@"`,
+         "kiteline-pane",
+         ...shell,
+       ];
+@@ -385,7 +389,7 @@ export class Control {
+         this.fail(error instanceof Error ? error : new Error(String(error))),
+       );
+     } else {
+-      this.child = spawn(tmuxBinary, ["-S", o.socket, "-f", config, "-u", "-C", ...command], {
++      this.child = spawn(tmuxFor(o.socket), ["-S", o.socket, "-f", config, "-u", "-C", ...command], {
+         // -c expands tmux formats; the new private server inherits this literal cwd.
+         cwd: creating ? o.workspacePath : undefined,
+         env: { ...tmuxEnvironment(), ...(creating ? terminalIdentityEnvironment(o) : {}) },
+diff --git a/packages/terminal-recorder/src/model.ts b/packages/terminal-recorder/src/model.ts
+index 7b3987e..ec6c2b2 100644
+--- a/packages/terminal-recorder/src/model.ts
++++ b/packages/terminal-recorder/src/model.ts
+@@ -28,6 +28,7 @@ import {
+ } from "@kiteline/shared/protocol";
+ import {
+   atGround,
++  keyboardVT,
+   mouseEncodingVT,
+   adaptTerminalProfile,
+   terminalOptions,
+@@ -35,6 +36,7 @@ import {
+ } from "@kiteline/shared/terminal";
+ import type { TerminalEvent } from "@kiteline/shared/protocol/ipc";
+ import { limitTerminalNotice, terminalNotice } from "./notice.js";
++import { parseProgramResume, type ProgramResume } from "@kiteline/shared/protocol/program-resume";
+ 
+ const { Terminal } = headless;
+ const { SerializeAddon } = serialize;
+@@ -63,9 +65,11 @@ interface ModelOptions {
+   cols: number;
+   rows: number;
+   historyLines: number;
++  resumeToken?: string;
+ }
+ 
+ interface ModelEvents {
++  programResume?: (pid: number, resume?: ProgramResume) => void;
+   fault: (error: Error) => void;
+   backlogChanged: () => void;
+   notice?: (notice: TerminalNotice) => void;
+@@ -157,6 +161,16 @@ export class Model {
+       return true;
+     });
+ 
++    this.terminal.parser.registerOscHandler(7577, (body) => {
++      const report = parseProgramResume(body, options.resumeToken ?? "");
++
++      if (report) {
++        this.events.programResume?.(report.pid, report.resume);
++      }
++
++      return true;
++    });
++
+     this.terminal.parser.registerOscHandler(133, (body) => {
+       if (body === "A" || body.startsWith("A;")) {
+         this.finishProgramStatus();
+@@ -328,6 +342,7 @@ export class Model {
+       const data = Buffer.from(
+         this.serializer.serialize({ scrollback }) +
+           mouseEncodingVT(this.terminal) +
++          keyboardVT(this.terminal) +
+           titleVT(this.title),
+       );
+ 
+diff --git a/packages/terminal-recorder/src/session.ts b/packages/terminal-recorder/src/session.ts
+index 24f0b3e..9e8f1f6 100644
+--- a/packages/terminal-recorder/src/session.ts
++++ b/packages/terminal-recorder/src/session.ts
+@@ -53,8 +53,16 @@ export class RecordedSession {
+     this.initialized = options.type === "create";
+ 
+     this.model = new Model(
+-      { cols: options.cols, rows: options.rows, historyLines: options.historyLines },
+       {
++        cols: options.cols,
++        rows: options.rows,
++        historyLines: options.historyLines,
++        resumeToken: options.resumeToken,
++      },
++      {
++        programResume: (pid, resume) => {
++          this.emit({ type: "program.resume", sessionId: options.sessionId, pid, resume });
++        },
+         fault: (error) => this.fault(error),
+         backlogChanged: () => this.pressure(),
+         notice: (notice) => this.notice(notice),
+diff --git a/packages/web/src/terminal/reconnection.ts b/packages/web/src/terminal/reconnection.ts
+index 3d8b89b..8196467 100644
+--- a/packages/web/src/terminal/reconnection.ts
++++ b/packages/web/src/terminal/reconnection.ts
+@@ -52,6 +52,7 @@ export class TerminalReconnection {
+   private eligible = true;
+   private receivedAfterError = false;
+   private reopening = false;
++  private reachable = true;
+   private unobserve: () => void;
+ 
+   constructor(
+@@ -68,6 +69,7 @@ export class TerminalReconnection {
+         this.restoreWhenReady(frame.snapshot);
+       },
+       disconnected: () => {
++        this.reachable = false;
+         this.receivedAfterError = false;
+       },
+       disconnect: () => this.options.disconnect(),
+@@ -93,7 +95,21 @@ export class TerminalReconnection {
+     this.restoreWhenReady();
+   }
+ 
++  // An attempt spent while the device was going away says nothing about the device that returned.
++  private noteReachability(snapshot: BrowserConnectionSnapshot): void {
++    const device = snapshot.devices?.find((item) => item.id === this.options.deviceId);
++    const reachable =
++      snapshot.status === "connected" && deviceDisplayState(device, snapshot.status).operable;
++
++    if (reachable && !this.reachable) {
++      this.eligible = true;
++    }
++
++    this.reachable = reachable;
++  }
++
+   restoreWhenReady(snapshot: BrowserConnectionSnapshot = this.connection.snapshot()): void {
++    this.noteReachability(snapshot);
+     if (!this.eligible || !this.options.visible()) {
+       return;
+     }

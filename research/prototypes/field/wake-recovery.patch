@@ -1,0 +1,180 @@
+--- a/packages/web/src/lib/browser-connection.ts
++++ b/packages/web/src/lib/browser-connection.ts
+@@ -50,6 +50,11 @@
+ const unansweredProbeTimeoutMs = 10_000;
+ const establishmentTimeoutMs = 30_000;
+ const reconnectDelayMs = 1500;
++// Prototype: a page that was hidden this long most likely holds a dead socket, so doubt it sooner.
++const suspectAfterHiddenMs = 5_000;
++const wakeProbeRoundTrips = 4;
++const wakeProbeMinimumMs = 1_000;
++const wakeProbeMaximumMs = 3_000;
+ 
+ export class BrowserConnection {
+   private attempt = 0;
+@@ -60,6 +65,9 @@
+   private deadline?: ReturnType<typeof setTimeout>;
+   private waiting?: ReturnType<typeof setTimeout>;
+   private reconnect?: ReturnType<typeof setTimeout>;
++  private hiddenAt?: number;
++  private pingedAt?: number;
++  private roundTripMs = 0;
+   private interval?: ReturnType<typeof setInterval>;
+   private targets: Extract<BrowserControlMessage, { type: "watch.set" }>["targets"] = [];
+   private listeners = new Set<() => void>();
+@@ -108,14 +116,32 @@
+ 
+   probeAndSyncNotices(): void {
+     if (!this.options.visible()) {
++      this.hiddenAt ??= Date.now();
++
+       return;
+     }
+ 
+-    this.probe();
++    const woke = this.hiddenAt !== undefined && Date.now() - this.hiddenAt >= suspectAfterHiddenMs;
++
++    this.hiddenAt = undefined;
++    if (woke) {
++      clearTimeout(this.waiting);
++      this.waiting = undefined;
++    }
++
++    this.probeWithin(woke ? this.wakeProbeTimeout() : unansweredProbeTimeoutMs);
+     this.send({ type: "notices.sync" });
+   }
+ 
+-  probe = (): void => {
++  probe = (): void => this.probeWithin(unansweredProbeTimeoutMs);
++
++  private wakeProbeTimeout(): number {
++    const patience = this.roundTripMs * wakeProbeRoundTrips;
++
++    return Math.min(wakeProbeMaximumMs, Math.max(wakeProbeMinimumMs, patience));
++  }
++
++  private probeWithin(timeoutMs: number): void {
+     if (this.socket?.readyState !== socketOpen) {
+       return;
+     }
+@@ -123,14 +149,15 @@
+     // Additional probes must not postpone the first unanswered probe's deadline.
+     this.waiting ??= setTimeout(() => {
+       this.waiting = undefined;
+-      this.retry();
++      this.retry(0);
+       for (const terminal of this.terminals) {
+         terminal.disconnect();
+       }
+-    }, unansweredProbeTimeoutMs);
++    }, timeoutMs);
+ 
++    this.pingedAt ??= Date.now();
+     this.send({ type: "ping" });
+-  };
++  }
+ 
+   private publish(next: BrowserConnectionSnapshot): void {
+     this.state = next;
+@@ -205,6 +232,11 @@
+         this.waiting = undefined;
+         const message: BrowserEvent = JSON.parse(String(event.data));
+ 
++        if (message.type === "pong" && this.pingedAt !== undefined) {
++          this.roundTripMs = Date.now() - this.pingedAt;
++          this.pingedAt = undefined;
++        }
++
+         if (message.type === "devices.changed") {
+           this.publish({ ...this.state, devices: message.devices });
+         }
+@@ -241,13 +273,14 @@
+     clearTimeout(this.deadline);
+     clearTimeout(this.waiting);
+     this.waiting = undefined;
++    this.pingedAt = undefined;
+     const socket = this.socket;
+ 
+     this.socket = undefined;
+     socket?.close();
+   }
+ 
+-  private retry(): void {
++  private retry(delayMs = reconnectDelayMs): void {
+     this.clearAttempt();
+ 
+     this.publish({
+@@ -264,7 +297,7 @@
+     }
+ 
+     clearTimeout(this.reconnect);
+-    this.reconnect = setTimeout(() => void this.connect(), reconnectDelayMs);
++    this.reconnect = setTimeout(() => void this.connect(), delayMs);
+   }
+ 
+   versionChanged(): void {
+--- a/packages/web/src/terminal/reconnection.ts
++++ b/packages/web/src/terminal/reconnection.ts
+@@ -48,10 +48,17 @@
+   disconnect(): void;
+ }
+ 
++const restoreWindowMs = 60_000;
++const promptRestores = 3;
++const restoreDelayMs = 2_000;
++const restoreDelayMaximumMs = 15_000;
++
+ export class TerminalReconnection {
+   private eligible = true;
+   private receivedAfterError = false;
+   private reopening = false;
++  private restored: number[] = [];
++  private rearm?: ReturnType<typeof setTimeout>;
+   private unobserve: () => void;
+ 
+   constructor(
+@@ -83,6 +90,20 @@
+     this.connection.probe();
+   }
+ 
++  // A terminal that keeps failing right after it is ready must not restore in a tight loop.
++  probeAfterRestore(): void {
++    const now = Date.now();
++
++    this.restored = this.restored.filter((at) => now - at < restoreWindowMs);
++    const extra = this.restored.length - promptRestores;
++
++    clearTimeout(this.rearm);
++    this.rearm = setTimeout(
++      () => this.connection.probe(),
++      extra < 0 ? 0 : Math.min(restoreDelayMaximumMs, restoreDelayMs * 2 ** extra),
++    );
++  }
++
+   reopen(): void {
+     this.eligible = true;
+     this.reopening = this.options.state().status !== "ended";
+@@ -130,10 +151,12 @@
+ 
+     this.eligible = false;
+     this.reopening = false;
++    this.restored.push(Date.now());
+     this.options.restore(history);
+   }
+ 
+   dispose(): void {
++    clearTimeout(this.rearm);
+     this.unobserve();
+   }
+ }
+--- a/packages/web/src/terminal/screens.ts
++++ b/packages/web/src/terminal/screens.ts
+@@ -293,6 +293,8 @@
+     if (screen === this.candidate) {
+       if (state.status === "ready") {
+         this.promote(screen);
++        // Prototype: earn the next automatic recovery now, not at the next periodic ping.
++        this.recovery.probeAfterRestore();
+ 
+         return;
+       }

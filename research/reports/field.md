@@ -300,3 +300,191 @@ prior/ 两份报告以读源码为主，写于 11-10 与 12-06；下面只写它
 4. **通知分批**：Fitz 等 2019（237 人，约两周，自报）一天三批最好，每小时一批几乎无益，**全部关掉反而更焦虑**。支持“回来时一次看完”，不支持“完全不提醒”。
 
 来源链接：[MIT DSpace](https://dspace.mit.edu/handle/1721.1/90280)、[Mackay PDF](https://www.lri.fr/~mackay/pdffiles/TOCHI2000.SaferPaper.pdf)、[PSNet](https://psnet.ahrq.gov/issue/video-analysis-factors-associated-response-time-physiologic-monitor-alarms-childrens-hospital)、[Fitz 2019](https://scholars.duke.edu/publication/1402953)。
+
+## 恢复延迟：手机醒来后多久能看到活的终端【实测】
+
+起因：10 个手机客户端的 128 条差评里，连接与恢复并列第一（27 条）。上一轮的 C1 已让事件连接能判死，但没有人量过“用户从口袋里拿出手机到看见新输出”要多久。
+
+做法：Chromium 经过一个 TCP 代理连到产品；终端每 0.2 秒打印一次时间戳；页面隐藏 15 秒，期间把旧连接弄坏，再切回前台，量到第一条新时间戳出现为止。脚本在 `research/prototypes/field/recover.mjs`、`twice.mjs`。
+
+- **黑洞**：旧连接既不断开也不通。模拟换 Wi-Fi、NAT 过期、系统挂起后的半开连接。
+- **重置**：旧连接直接收到断开。
+
+| 情形 | Kiteline 0.5.0 | Kiteline + 原型 | Ovis 0.5.19 |
+| --- | --- | --- | --- |
+| 黑洞，醒来到新输出 | 11.6、11.7、11.7、11.9、12.0 秒 | **1.95、1.88、1.80 秒** | 6.3、12.4 秒 |
+| 隐藏期间被重置 | 0.14–0.16 秒 | 0.17–0.21 秒 | 0.24、0.42 秒 |
+| 可见时连断两次，间隔 3 秒 | 第一次 1.7 秒；**第二次 40 秒内没有恢复**，停在“Connection closed / Reconnect”，要手动点 | 1.67、1.73 秒 | 0.42、0.45 秒 |
+| 间隔 9 秒、25 秒 | 1.7–2.0 秒 | 1.6–1.8 秒 | 0.28–0.54 秒 |
+
+**原因【源码】**
+- 11.7 秒 = 探测无应答等 10 秒（`browser-connection.ts` 的 `unansweredProbeTimeoutMs`）+ 固定重连延迟 1.5 秒 + 重建。页面刚从长时间隐藏回来，与一直可见时用的是同一个 10 秒。
+- 第二次不恢复：终端的自动重连资格用掉一次后，要等“终端就绪后又收到 `pong`”才恢复（`docs/design/protocol.md` “WebSocket 连接”一节，有意为之）。`pong` 只来自 15 秒一次的周期 ping 或切换可见性，所以恢复后的头十几秒里再断一次，就停在手动按钮。电梯、地铁、Wi-Fi 切蜂窝正是连续断两次的场景【推断】。
+
+**原型**（`research/prototypes/field/wake-recovery.patch`，三个文件约 54 行新增，基于 4c7361a，对当前主检出 `git apply --check` 通过）
+1. 隐藏超过 5 秒再回来，这一次探测只等 4 个实测往返时间，下限 1 秒、上限 3 秒；判死后立即重连。
+2. 终端恢复就绪后马上发一次 ping，让资格由真实的 `pong` 重新取得。规则本身没有改，只是不再等下一个周期。
+3. 防循环：60 秒内第三次自动恢复起，推迟发这个 ping（2 秒起翻倍）。人为让终端每次就绪 1.5 秒后就断，60 秒内：现版本 1 次后停下，原型 3 次后停下，都落在手动按钮，没有形成循环【实测】。
+- 上表的原型数据来自固定 1.5 秒的第一版；第二版的慢链路数据见下。相关的 4 个既有测试文件 76 项通过；没有写新测试，没有跑整套。
+
+**五个对手独立踩过同一个坑【源码、提交说明】**
+| 项目 | 日期 | 说法 |
+| --- | --- | --- |
+| HAPI a794be08 | 08-15 | “A suspended mobile tab can lose its SSE connection without the browser ever noticing” |
+| Ovis c02384335、77097df3a | 12-05、12-06 | Wi-Fi 切 5G、NAT 过期、短暂后台都会让连接“仍显示 OPEN”；按往返时间定探测期限，4 个往返、1 到 3 秒 |
+| Ovis 421231367 | 12-22 | “A phone that was locked often comes back with a socket that reads open but is dead”；6.1 秒降到 2.1 秒 |
+| cmux 20e91253f | 12-12 | iOS 长时间后台后重拨半开会话 |
+| Tern `client.rs:1250` | – | 醒来后只容忍 1500 毫秒 |
+
+Ovis 在 **Android 16 模拟器**上的测量（77097df3a 提交说明）回答了我最担心的问题：普通切后台约 5 秒后系统会直接断开应用的网络，连接是“重置”，回来 0.1–0.4 秒就好；半开连接是“the one slow case”。所以 11.7 秒**不是每次都发生**，但锁屏、换网时会发生。我用的 Ovis 0.5.19 还没有 12-22 的修复。
+
+**最强反对理由**
+- 探测期限太短会误杀慢链路上的活连接，代价是一次重连。Ovis 自己列出了这个代价：醒来后首次应答超过 2 秒的活连接会被替换。
+- 局限：桌面 Linux 上的无头 Chromium，隐藏页的 JS 仍在运行；真手机会冻结页面、可能直接丢弃整页。样本每格 2 到 5 次，机器同时有别的任务。**我没有在真 iOS 或真 Android 上验证。**
+
+**对 Kiteline 的含义**：这是我目前见到的性价比最高的一处。它不加界面、不加概念，改的是每天发生很多次的那一秒。**什么会让我放弃第一点**：维护者在自己的手机上记录一周，醒来后探测超时的次数接近零。第二点（短时间断两次就停住）与此无关，仍然值得修。相关方：continuity。
+
+## 环境隔离更正（2026-12-24）
+
+主 agent 要求：试验用的 claude 会话要禁掉跨会话工具。更正前我启动的会话（Kiteline、Ovis、HAPI、CloudCLI、agent view 各组）都没有禁。处理：停掉全部未禁的会话，在四个隔离 HOME 的 `settings.json` 里 deny `SendMessage`、`ListAgents`、`RemoteTrigger`。检查了这几组的全部 10 份转写：没有调用过这两个工具，也没有匹配到来自其他会话的消息，所以**已有对照没有发现污染**。局限：入站消息只按几种文字特征匹配，格式不同会漏掉。
+
+## 厂商方案亲手试：Claude Code 自带的 agent view【实测，2.1.357，haiku，Linux】
+
+同样的 duration-kit 任务，在 `claude agents` 里连派两件。
+
+| | 观察 |
+| --- | --- |
+| 派活 | 在一个输入框里打字、回车、再打下一件。不用选目录、分支、终端。两件从派出到完成 17 秒和 21 秒，各自提交在 `.claude/worktrees/` 下的独立分支，主目录保持干净 |
+| 看进度 | 按“等你回答 / 工作中 / 已完成”分组，每行有一句话结果和耗时；空格就地预览并回复 |
+| 验收 | **没有任何 diff 或合并入口**，`?` 列出的快捷键里也没有。看完一句话总结，要自己去找分支 |
+| 关掉再开 | 杀掉整个 tmux，后台会话照常；在 Kiteline 的终端里重新打开，列表原样回来 |
+| 范围 | 只有 Claude，只有这台机器 |
+
+**放进 Kiteline 里用，比单独用好。** 在 Kiteline 终端里运行 `claude agents`：桌面和手机都直接可用，手机上点一行就进入会话，点选项就能回答问题（Chromium 手机模拟，412×839）；右侧 Git 面板的仓库菜单和分支列表自动认出两个 agent 自建的 worktree，验收入口正好补上厂商缺的那一段。没有任何适配代码。
+
+**但 Kiteline 的状态会变瞎。** 只开着列表时，有一个会话在等我回答：
+- 标题写着 `1 awaiting input · claude agents`，Kiteline 的标签栏显示了它；
+- `terminal list --json` 的 `programStatus` 是 `null`，侧栏没有徽标。点进那个会话后才变成 `blocked`。
+- 也就是说，厂商把 N 个会话收进一个终端后，“每个终端一个状态”的模型只看得到当前打开的那一个。没人看着时的情况见下一段。
+
+**没人看着时，默认什么都收不到【实测，抓了原始输出】**
+
+| Claude 设置 | 后台会话开始等人时，agent view 写给终端的东西 | Kiteline |
+| --- | --- | --- |
+| 默认（`preferredNotifChannel: auto`） | 只有标题变成 `1 awaiting input · claude agents`。没有 OSC 9、777、7501，也没有响铃 | 45 秒后侧栏仍无角标 |
+| 改成 `ghostty` | 另发 `OSC 777;notify;Claude Code;license file question needs your input: answer: Should I add a LICENSE file…(Yes… · No…)` | 角标出现，计入“完成或有通知”（绿色），不是“等待” |
+
+- 原因：Claude Code 默认只对认得出的终端（Ghostty、Kitty、iTerm2）发桌面通知，其他终端“什么都不发”（官方 terminal-config 文档）。Kiteline 里 `TERM_PROGRAM=tmux`。
+- 普通 `claude` 会话不受影响，走 OSC 7501。受影响的是 agent view，以及任何只靠 OSC 9/777 而不支持 7501 的程序的同类自动判断。
+- 最便宜的补法是使用指南里一行设置。Kiteline 的指南现在没有提（搜过 `docs/`）。我不建议冒充别的 `TERM_PROGRAM`。
+
+**对 Kiteline 的含义**：厂商在“派活和看进度”上已经做得比第三方好，不值得追。它明确留空的是：跨厂商、跨机器、手机上同一个画面、看代码改了什么。Kiteline 现在正好都站在这几处。相关方：attention（一个终端里有多个等待者）、review（agent 自建的 worktree 是验收对象，而且用户没有登记过它们）。
+
+## 厂商的跨会话消息：用户反应与含义（主 agent 的线索）
+
+**事实【官方文档】**（https://code.claude.com/docs/en/cross-session-messaging）：2.1.224（2026-08 上旬）起默认开启，同机会话走本机套接字，跨机和云端走 Anthropic 服务器；Claude 可以不经要求主动发；收件方可设 `crossSessionInbound` 为接受、扣留、拒绝；还能订阅“对方空闲时告诉我一次”。发件上限从 10 条、20 条一路放到 100,000 条（changelog）。
+
+**用户反应【他人说法】**（HN 49222824，173 分，71 条评论；GitHub 搜索）
+- 最多的一类是“我早就自己做了”：tmux send-keys、共享 markdown、IRC、Telegram、Redis 总线。49237212 总结得很准：“most of the comments are some form of ‘oh I already built this for myself’”。
+- 正面里最重的一条：50367876 “I just run one session per repo and they talk to each other directly… **eliminated the need for orchestration tools**.” 50373638（Conductor 停摆讨论）：普通 Claude Code，一个 worktree 一个会话，互相发消息，一个协调者派活，“fills the multi-agent gap pretty well”。
+- 未被满足的：49229756 “But what if I use parallel agents from different harnesses? Then I probably need to build my own communication tool”。
+- 担忧：49244722 “This totally breaks sandbox / VM isolation if you have Remote Control enabled”；49228661 把它比作远程代码执行。GitHub 上的问题集中在**送达不可靠**（#86012、#86069、#86275：显示已发送，实际落在输入框里没提交，或收件会话卡住 15–20 分钟），不是“被打扰”。
+- 我没有找到用户抱怨“收到不请自来的消息”的帖子。没找到不等于没有；本项目自己就误发过一次。
+
+**含义**
+1. 同厂商的多 agent 协作已经免费自带。第三方若只提供“让 Claude 们互相说话”，没有存在理由。
+2. 剩下的空位是**跨厂商**。411 份配置自述里有 111 份同时提到 Claude 和 Codex，这个空位是真的，但用户普遍用几十行脚本就填上了，价值不高。Kiteline 的 `terminal send` 已经够用，应当做到可靠（collab 发现 Codex、Gemini 上回车没有提交），不必做成消息系统。
+3. 厂商自己也栽在“显示已送达、其实没提交”，与 collab 的发现同类。**可靠的送达确认比更多的协作概念值钱。**
+
+## 411 份真实配置自述：重度用户到底在用什么【他人说法，我手工归类】
+
+来源：Ask HN “What's your current AI agentic setup?”（50366117，2026-11-04，573 分，716 条有效评论，其中 411 条直接回答）。上一轮报告没有用过它。样本自选、偏英语和爱折腾的人，提到不等于天天用；下面是对 411 条直接回答的关键词计数，工具名可能有零星误判。
+
+| 提到 | 条数 | 提到 | 条数 |
+| --- | --- | --- | --- |
+| Codex / Claude Code | 125 / 124 | herdr | 34 |
+| Claude 和 Codex 都提到 | 111 | tmux 或 zellij | 20 |
+| VS Code、Cursor、Zed 等编辑器 | 84 | Orca | 12 |
+| 审阅（review，多数指让另一个模型审） | 68 | cmux / Conductor | 3 / 3 |
+| 沙箱、虚拟机、容器 | 47 | 通知 | 7 |
+| worktree | 15 | diff | 6 |
+
+**手机**：逐条读过后，约 30 人（7%）明确从手机或平板驱动 coding agent。
+
+| 方式 | 人数 | 例 |
+| --- | --- | --- |
+| 厂商自带（Claude remote control、Claude/Codex 应用） | 10 | 50374270 “nowadays i just launch claude remote control and just talk to it through my phone” |
+| 第三方应用（Orca 3，T3、OpenChamber、Collie 各 1） | 6 | 50379466 “Now I hardly open my laptop” |
+| Telegram、Slack 机器人 | 5 | 50378776 |
+| 自己写的 | 5–6 | 50377945：tmux 会话跨桌面、笔记本、服务器，手机跟进，“got tired of juggling that, so I built Hangar” |
+| 纯 SSH/mosh | 2 | 50374380 |
+
+**最像 Kiteline 目标用户的一句**：50376357 “Tmux for remote access and session durability. I'd prefer to find a setup where I could **access the same session through a web interface and seamlessly switch back to TUI**.” 这正是 Kiteline 的样子，他不知道有这个东西。
+
+**瓶颈自述**：50381009 “The bottleneck is me understanding what code is going in”；50385630 “I don't want my knowledge of the system to degrade rapidly”；50387527 “I don't see how I could add more without being overwhelmed”；50370886 “I used to work with up to 6 Claude CLIs in parallel and couldn't go further”（因为 walls of text，于是自己做了折叠的画布）。
+
+**回到朴素**：50380973 “back to just the default coding apps”；50379808 试过 Paseo、Kepler 后 “just going back… all you need are Git worktrees and a decent OS environment”；50378115 从 cmux 换到 Rex：“I realized I only used two features of cmux: tabs and workspaces… starting to be bloated”。
+
+## 一次天然实验：Conductor 被收购，用户为什么走、去了哪【他人说法】
+
+2026-11-04 Conductor 宣布加入 Meta，关闭新注册，云服务限期停止；几天后公告改成 “Plans have changed! We'll still be developing Conductor”（https://www.conductor.build/announcement）。HN 50369503（222 分，228 条评论）集中说明了人们早先为什么离开：
+
+| 离开的理由 | 原话 |
+| --- | --- |
+| 要用自己的多台机器 | 50369888 “I only migrated to Orca when I needed better multi-machine control, and remote control”；50371299 “i ultimately wanted to use my own networked devices to do work, so i moved to herdr and then ultimately to t3 code” |
+| 要在手机上接着本机会话 | 50372452 “didn't support mobile app working with local instances… I'm extremely productive on mobile”；50376205、50377647 换到 Paseo，理由都是手机加开源 |
+| 怕被收购 | 50388360 “at least it might survive the founders getting acquihired since it's open source”；50376199 同意 |
+| 其实不需要 | 50371914 “I just use the official cli + desktop apps now. tmux + a bit of custom scripting works wonders”；50374171 “no different from Claude Code Desktop now, aside from multiple harness” |
+
+- 离开后仍不满意的一点又是连接：50372452 “sometimes it **loses connections to workspaces in a way that is hard to recover**”。
+- 反例：50371064 “used Orca for a week and then went back to Herdr… a lot of UI bugs”。功能多不等于留得住。
+- 注意：这类帖子里有大量创始人自荐，我只取了非利益相关者的自述。
+
+**对 Kiteline 的含义**：离开者的前三条理由正好是 Kiteline 的出身：自己的多台机器、手机上是同一个会话、开源自托管。**它不缺方向，缺的是这三件事做到不出错。** 最强反对理由：同样三条理由也把人送去了 Orca、Paseo、T3 Code，它们已有几万到十几万星；Kiteline 的差别只在“同一个终端，而不是另一套聊天界面”，而多数人并没有把这点说成理由。
+
+## Collie：与 Kiteline 手机端同一需求的另一条路【源码，AltanS/collie 3ba749cd，未实跑】
+
+自托管 PWA，给 herdr、Rex、tmux 等配手机端；单人主写；2026-06-28 起，1.8k 星。它是我找到的、处境与 Kiteline 最像的项目：一个人维护、自己每天在手机上用、不经应用商店。它选了相反的路：**不跑终端模拟器（ADR 0008），把屏幕文字识别成按钮和聊天**。
+
+**代价可以数出来**
+- 8,576 个提交，不到六个月，约九成出自维护者一人（含 agent 代写）；10 月 2,693，11 月 3,579。
+- CHANGELOG 约 1,889 条，**686 条（36%）点名某个具体 agent**。40 条点名某个 Claude Code 版本，涉及 25 个不同的 2.1.x（278 到 353 之间）。例：2.1.346 去掉提示前的一个星号，手机就发不出消息；2.1.330 改了倒计时用词，点“批准”被拒；2.1.339 换了提问样式，卡片消失。（按正则统计；其中少数是“在某版本上验证过”，不都是故障。）
+- 用户侧的说法一致：50378856 “herdr/collie are confused by the current subagents”。
+- Kiteline 不解析屏幕，这 36% 一条都没有。这是“不适配特定 agent”最硬的一份外部账单。
+
+**它从真实手机使用里学到、而我们可以直接拿走的四条**（各有决策记录，且多数是推翻自己后的结论）
+1. **列表不按紧急程度排序**（ADR 0063、0147）。最初把等待的排在最前并随轮询重排，“while the thumb was already moving: a wrong tap opens another terminal”。现在位置固定，紧急只做标记，另有一行汇总可跳到第一个等待者；手指按着时列表不动，抬起后再等 300 ms。（attention）
+2. **“看过”只有一份，存在 server，跨设备共享；只有在本产品里打开才算看过**（ADR 0003）。桌面上焦点扫过不算，因为“误清一次的代价是漏掉一个 agent，误留一次的代价是多点一下”。（attention、review）
+3. **不确定时由人决定，不要替人拒绝**（ADR 0142，2026-11-16）。约 30 条记录、几个月时间都在加“发送前后核对屏幕，不确定就拒绝”，最后整体反转：产品只能拒绝自己代劳，不能拒绝看着屏幕的人。唯四的硬限制：不往权限提示里塞消息，不把密钥发进普通输入框，不自动重发，别的 agent 的消息不盖住人的草稿。（collab：做送达确认时，回执要诚实，但不要变成关卡）
+4. **两个 agent 会互相道谢到上限**。它在给 agent 的说明里写明“只回答问题，不回执”。（collab）
+
+**它走偏的地方**：手机遥控器长出了 agent 间消息、多机编队、插件系统、数学排版、语音引擎、12 种语言、主题格式；210 份决策记录，66 份已被取代。9 月承诺“什么都不收集”（ADR 0034），11 月改为默认开启的匿名计数（ADR 0129）。**每一步都有理由，合起来就是一个人每月三千次提交。**
+
+**对 Kiteline 的含义**：同一需求下，“终端本身就是手机界面”省掉了三分之一以上的维护，代价是没有大按钮和聊天排版。应当借它的行为规则（1–3），不借它的识别层。**什么会推翻这个判断**：若真机上 49 列的原生 TUI 读起来确实难受到用户不愿用，识别层就有了价值；差评分类里可读性占 21/128，不是零。
+
+## Rex 正式开放的讨论：与 Kiteline 本质相同的产品，人们因为什么上瘾【他人说法】
+
+HN 50749139（2026-12-03，1,122 分，383 条）。Rex 是原生终端加常驻 server 加 iOS，免费、闭源、不锁 agent，核心体验和 Kiteline 一样：**同一批终端，在哪台设备上都是它**。上一轮没有这份材料。
+
+**让人不愿退回去的只有一件事，而且要接上第二台设备才会感到**
+- 50754354 “I've been using rex on my macbook for a couple months, and **wondered what's the big deal. This week I connected my desktop and phone… now I see what all the fuss is about**.”
+- 50751949 “tmux for **when I forget to launch my session**… even that small bit of friction is gone… I can kick off a command, lock my phone screen, drive to my kid's daycare, and my session is right there waiting for me. It's magic.”
+- 50756236、50756342 同一点：“**without having to remember to attach**”。
+- 50750554 “It's kind of like Tailscale, there's no going back.”
+- 50753051 手机端：“feels more **reliable** than all the others i've tried, which always seems to have a **finicky UI mapping of the terminal experience**”。这是对“手机上就该是同一个终端”最直接的外部支持。50750592 也强调 “directly via the tty”。
+
+**它没有、而 Kiteline 已经有的**
+- 浏览器：50751713 因为用 Chromebook，自己重写了一个 server 只为 “a good web experience”；50758038 “I miss having a good remote web interface”。
+- Android：至少 4 人追问，官方回答“存在但未开放”。Linux 桌面端未发布；iOS 端要求 iOS 26（50759945）。
+- 开源、不依赖风投：50754084、50750370、50752338。
+- 即：**Rex 的空位恰好就是“网页”能一次补齐的那几个平台**。
+
+**没被说服的人**
+- 50753419、50768357 试过后回到 herdr，“I don't see the appeal”；50751517 “emperor's new clothes vibes”；50753957 “mosh + zellij… killer combo”。
+- 50750801 “after using T3 code I'm having a hard time going back to TUIs”（要公式、图表、可交互 HTML）；50750769 同向。50753291 “then the claude mobile app and remote control happened”。
+- 50751795 跨大西洋希望有 mosh 式的延迟补偿。
+
+**对 Kiteline 的含义**
+1. 上瘾点是“**不用提前准备**”：任何终端天生就在所有设备上，而不是“记得在它里面开”。Kiteline 现在要求终端从 Kiteline 创建。continuity 的接管原型正对着这一点，这批原话支持把它排在前面。
+2. 单设备用户感觉不到价值，第二台设备接上才有。首次体验应尽快走到“手机上看到刚才那个终端”，而不是先展示功能。
+3. 与 Rex 比原生手感会输，不要比。能赢的是浏览器覆盖、开源自托管，以及 Rex 没有的验收（文件、Git、diff）。

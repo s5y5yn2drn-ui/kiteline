@@ -155,7 +155,7 @@ const cases = {
   gitlog: ["git -C /home/user/kiteline --no-pager log --color=always --stat -60; sleep 60"],
   vim: ["vim -u NONE -c 'set mouse=a number' /home/user/kiteline/docs/design/terminal.md", async ({ key }) => { await delay(1200); key("50j"); await delay(300); }],
   // Real Claude Code in a throwaway repo: one tiny haiku task that must stop at an edit permission prompt.
-  claude: ["claude --model haiku", async ({ key, tmux }) => {
+  claude: ["claude --model haiku --disallowedTools SendMessage,ListAgents", async ({ key, tmux }) => {
     const screen = () => tmux("capture-pane", "-p", "-t", "%0");
     for (let i = 0; i < 60 && !/trust|Welcome|\\? for|❯/i.test(screen()); i++) await delay(500);
     // The folder is an empty repo made for this test; CLAUDE_CONFIG_DIR keeps the answer out of ~/.claude.

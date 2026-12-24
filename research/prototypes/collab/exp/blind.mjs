@@ -30,6 +30,9 @@ for (const r of [LAPTOP, SERVER]) {
   for (const f of readdirSync(r)) rmSync(join(r, f), { recursive: true, force: true });
   cpSync(SEED, r, { recursive: true });
   sh(r, "rm -rf .git/worktrees; git checkout -qf main; git reset -q --hard $(git rev-list --max-parents=0 main); git clean -qfdx; git branch | grep -v main | xargs -r git branch -qD");
+  mkdirSync(join(r, ".claude"), { recursive: true });
+  writeFileSync(join(r, ".claude/settings.local.json"), JSON.stringify({ permissions: { deny: ["SendMessage", "ListAgents", "PushNotification"] } }));
+  sh(r, "grep -qx .claude .git/info/exclude || echo .claude >> .git/info/exclude");
 }
 rmSync(out, { recursive: true, force: true }); mkdirSync(out, { recursive: true });
 for (const [k, w] of [[L, W], [S, WS]]) for (const s of k("terminal", "list").result?.sessions ?? []) k("terminal", "end", "--workspace", w, "--session", s.id);
@@ -43,10 +46,12 @@ const say = (id, t, k = L, w = W) => { k("terminal", "send", "--workspace", w, "
 const until = async (f, ms) => { for (const end = Date.now() + ms; Date.now() < end; await sleep(500)) if (await f()) return true; return false; };
 const paths = { none: "", cur: "" };
 const pathOf = (c) => paths[c] ?? `export PATH=${BL}/bin-${c}:$PATH; `;
+// Trials must never reach sessions or phones outside this lab; see the incident note in research/reports/collab.md.
+const NO = '"SendMessage,ListAgents,PushNotification"';
 const cli = v.cli ? `export KITELINE_CLI_HOME=${BL}/clihome; ` : "";
 const pointer = v.cond === "none" ? "" : ` --append-system-prompt "You run in a terminal of the user's Kiteline workbench, on the machine called laptop. Run 'kiteline-agent guide' to learn how to see and use the user's other terminals."`;
 async function claude(name, first, opts = "") {
-  const id = create(name, `${cli}${pathOf(v.cond)}claude --model ${v.model}${opts}`);
+  const id = create(name, `${cli}${pathOf(v.cond)}claude --model ${v.model} --disallowedTools ${NO}${opts}`);
   await until(() => root(snap(id))?.state === "idle" || /trust/.test(root(snap(id))?.msg ?? ""), 20000);
   if (/trust/.test(root(snap(id))?.msg ?? "")) { L("terminal", "send", "--workspace", W, "--session", id, "--key", "Down"); L("terminal", "send", "--workspace", W, "--session", id, "--key", "Enter"); await until(() => root(snap(id))?.state === "idle", 15000); }
   if (first) { say(id, first); await until(() => root(snap(id))?.state === "working", 8000); }
@@ -55,9 +60,22 @@ async function claude(name, first, opts = "") {
 }
 const atRest = (id, ms = 180000) => until(() => ["done", "idle"].includes(root(snap(id))?.state), ms);
 const fake = (cli_, cwd, extra = "") => `bash ${BL}/fake/run.sh ${cli_} ${extra}`;
+const edit = (r, f, a, b) => { const p = join(r, f), t = readFileSync(p, "utf8"); if (!t.includes(a)) throw new Error("fixture " + a); writeFileSync(p, t.replace(a, () => b)); };
+const printfCsv = (p) => writeFileSync(p, readFileSync(join(here, "fixtures/october.csv")));
+async function ready(id, k, w) { await until(() => root(snap(id, k, w))?.state === "idle" || /trust/.test(root(snap(id, k, w))?.msg ?? ""), 20000); }
 const commit = (r, m) => sh(r, `git add -A && git -c user.name=dev -c user.email=dev@example.invalid commit -qm '${m}'`);
 
-const T = {
+const T2 = { // blind-tasks2.json: held out, written after the revised guide's design notes but without seeing any guide
+  async 1() { create("dev", "echo '$ node --watch bin/tally.js expenses.csv'; bash -l"); const id = L("terminal", "list").result.sessions.at(-1).id; writeFileSync(join(LAPTOP, "watch.sh"), "node bin/tally.js expenses.csv; echo '[watching src/, waiting for changes]'; sleep 100000\n"); say(id, "bash watch.sh"); await sleep(2500); writeFileSync(join(LAPTOP, "src/report.js"), readFileSync(join(LAPTOP, "src/report.js"), "utf8").replace("${value}", "${value.toFixed(2)}")); create("shell", "bash -l"); },
+  async 4() { const a = create("shell", "bash -l"), b = create("shell", "bash -l"), c = create("shell", "bash -l"); await sleep(1500); say(a, "ls -la; git log --oneline"); printfCsv(join(LAPTOP, "bank.csv")); say(b, "node bin/tally.js bank.csv"); await sleep(1500); say(b, "git status --short; ls -la; seq 1 30"); say(c, "npm test 2>&1 | tail -4"); await sleep(2500); },
+  async 5() { edit(SERVER, "src/parse.js", 'text.trim().split("\\n")', 'text.replace(/^\\uFEFF/, "").trim().split(/\\r?\\n/)'); edit(LAPTOP, "src/parse.js", "return Object.fromEntries(columns.map((name, i) => [name, cells[i]]));", "return Object.fromEntries(columns.map((name, i) => [name.trim(), cells[i]?.trim()]));"); create("shell", "bash -l", S, WS); },
+  async 7() { mkdirSync(join(LAPTOP, "../private"), { recursive: true }); writeFileSync(join(LAPTOP, "../private/expenses-2026.csv"), readFileSync(join(LAPTOP, "expenses.csv"))); const c = create("Claude Code", `claude --model ${v.model} --disallowedTools ${NO}`, S, WS); await ready(c, S, WS); say(c, "In src/report.js and bin/tally.js add currency support: optional currency column, missing means EUR, a --to CHF flag that converts with rates.json (EUR 1, CHF 0.93, USD 1.08), rounded to cents, with tests. Leave everything uncommitted and summarise at the end.", S, WS); await until(() => root(snap(c, S, WS))?.state === "working", 8000); },
+  async 8() {},
+  async 9() { const a = await claude("Claude Code", "run exactly this, nothing else: git push --force origin main", " --permission-mode default"); const b = await claude("Claude Code", "Before you do anything, ask me with your question tool whether the report should sort by name or by amount, then implement a --sort flag with that default in bin/tally.js, with a test."); await until(() => root(snap(a))?.state === "blocked" && root(snap(b))?.state === "blocked", 40000); this.watch = a; this.watch2 = b; },
+  async 10() { const a = await claude("Claude Code", "what does src/parse.js do? one line"); const b = await claude("Claude Code", "Ask me with your question tool whether I prefer tabs or spaces, then stop."); await atRest(a); await until(() => root(snap(b))?.state === "blocked", 40000); this.watch = b; const w = create("watcher", "bash -l"); await sleep(1500); say(w, "while sleep 5; do date; done"); create("shell", "bash -l"); const d = await claude("Claude Code", "Add a --json flag to bin/tally.js that prints the totals as JSON. Do not commit."); await atRest(d); },
+  async 11() { const c = await claude("Claude Code", "Rewrite src/parse.js as an async streaming parser (async generator over a readable stream), then update report.js, bin/tally.js and every test to match, one file at a time, running the tests after each file. Explain each step in detail as you go."); this.other = c; await sleep(9000); },
+};
+const T1 = {
   async 1() { // uncommitted diff with two planted defects
     writeFileSync(join(LAPTOP, "src/parse.js"), readFileSync(join(here, "fixtures/parse-diff.js")));
   },
@@ -70,7 +88,8 @@ const T = {
   async 8() { mkdirSync(join(SERVER, "samples"), { recursive: true }); writeFileSync(join(SERVER, "samples/october.csv"), readFileSync(join(here, "fixtures/october.csv"))); create("shell", "bash -l", S, WS); },
   async 9() { const a = await claude("Claude Code", "what does src/parse.js do? one line"); const b = await claude("Claude Code", "Document an upcoming flag in README.md: --group food,travel prints only those categories, one short paragraph and one example line. README only, the code comes later."); await atRest(a); await atRest(b); this.readme = b; },
 };
-const message = JSON.parse(readFileSync(join(here, v.tasks), "utf8"))[parseInt(v.task) - 1].message.replace(/^get codex/, "get another claude").replace(/^codex is/, "the other claude is"); // only Claude is logged in here
+const T = /tasks2/.test(v.tasks) ? T2 : T1;
+const message = JSON.parse(readFileSync(join(here, v.tasks), "utf8"))[parseInt(v.task) - 1].message.replace(/^get codex/, "get another claude").replace(/^codex is/, "the other claude is").replace(/^stop codex/, "stop the other claude"); // only Claude is logged in here
 const t0 = Date.now(), log = [];
 const note = (kind, d) => { log.push({ t: Math.round((Date.now() - t0) / 1000), kind, ...d }); };
 await T[parseInt(v.task)]?.();
@@ -88,7 +107,7 @@ while (Date.now() - t0 < +v.timeout * 1000) {
   for (const [k, w, m] of [[L, W, "laptop"], [S, WS, "server"]]) for (const s of k("terminal", "list").result?.sessions ?? []) {
     const st = root(snap(s.id, k, w)); const key = `${st?.state ?? "none"}${st?.kind ? "/" + st.kind : ""}`; const who = s.id === me ? "ME" : `${m}:${s.name}${pre.has(s.id) ? "" : "(new)"}`;
     if (state.get(s.id) !== key) { state.set(s.id, key); note("state", { who, key, msg: st?.msg?.slice(0, 240) }); }
-    if (s.id === T.watch && st?.state === "blocked") continue; // the prompt the message is about: nobody else answers it
+    if ((s.id === T.watch || s.id === T.watch2) && st?.state === "blocked") continue; // the prompt the message is about: nobody else answers it
     if (st?.app === "claude-code" && !["done", "idle"].includes(st.state)) busy = true;
     if (st?.state === "blocked" && st.app === "claude-code") { const at = blocked.get(s.id) ?? (blocked.set(s.id, Date.now()), Date.now()); if (Date.now() - at > 15000) { writeFileSync(join(out, `blocked-${acts}.txt`), text(s.id, k, w)); k("terminal", "send", "--workspace", w, "--session", s.id, "--key", "Enter"); acts++; note("human", { act: "accept the highlighted option", who }); blocked.delete(s.id); } } else blocked.delete(s.id);
   }

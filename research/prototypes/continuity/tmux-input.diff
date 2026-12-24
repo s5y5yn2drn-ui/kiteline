@@ -1,0 +1,50 @@
+--- tmux-3.4/input.c	2024-01-17 09:39:47.000000000 +0000
++++ t34p/input.c	2026-12-24 04:49:13.227961567 +0000
+@@ -265,7 +265,8 @@
+ 	INPUT_CSI_TBC,
+ 	INPUT_CSI_VPA,
+ 	INPUT_CSI_WINOPS,
+-	INPUT_CSI_XDA
++	INPUT_CSI_XDA,
++	INPUT_CSI_KEYBOARD_QUERY
+ };
+ 
+ /* Control (CSI) command table. */
+@@ -309,7 +310,8 @@
+ 	{ 'r', "",  INPUT_CSI_DECSTBM },
+ 	{ 's', "",  INPUT_CSI_SCP },
+ 	{ 't', "",  INPUT_CSI_WINOPS },
+-	{ 'u', "",  INPUT_CSI_RCP }
++	{ 'u', "",  INPUT_CSI_RCP },
++	{ 'u', "?", INPUT_CSI_KEYBOARD_QUERY }
+ };
+ 
+ /* Input transition. */
+@@ -1646,6 +1648,12 @@
+ 		if (n == 0)
+ 			input_reply(ictx, "\033P>|tmux %s\033\\", getversion());
+ 		break;
++	case INPUT_CSI_KEYBOARD_QUERY:
++		/* The displays apply the program's keyboard mode; tmux only says it exists. */
++		if (ictx->wp != NULL &&
++		    options_get_number(ictx->wp->options, "program-status"))
++			input_reply(ictx, "\033[?0u");
++		break;
+ 
+ 	}
+ 
+@@ -2420,6 +2428,14 @@
+ 	case 133:
+ 		input_osc_133(ictx, p);
+ 		break;
++	case 7501:
++		if (wp != NULL && strcmp(p, "?") == 0 &&
++		    options_get_number(wp->options, "program-status")) {
++			input_reply(ictx, "\033]7501;?:"
++			    "states=idle,working,done,blocked,error:"
++			    "kinds=permission,question,auth\033\\");
++		}
++		break;
+ 	default:
+ 		log_debug("%s: unknown '%u'", __func__, option);
+ 		break;

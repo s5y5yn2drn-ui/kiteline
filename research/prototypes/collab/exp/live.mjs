@@ -24,6 +24,9 @@ const git = (...a) => execFileSync("git", ["-C", repo, ...a], { encoding: "utf8"
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 rmSync(out, { recursive: true, force: true }); mkdirSync(out, { recursive: true });
 git("checkout", "-qf", "main"); git("reset", "-q", "--hard", git("rev-list", "--max-parents=0", "main").trim()); git("clean", "-qfdx");
+mkdirSync(join(repo, ".claude"), { recursive: true });
+writeFileSync(join(repo, ".claude/settings.local.json"), JSON.stringify({ permissions: { deny: ["SendMessage", "ListAgents", "PushNotification"] } }));
+execFileSync("bash", ["-c", "grep -qx .claude .git/info/exclude || echo .claude >> .git/info/exclude"], { cwd: repo });
 for (const l of git("worktree", "list", "--porcelain").split("\n\n").slice(1)) { const p = /worktree (.*)/.exec(l)?.[1]; if (p) git("worktree", "remove", "--force", p); }
 const projects = join(homedir(), ".claude/projects", repo.replace(/[^A-Za-z0-9]/g, "-"));
 const before = new Set(existsSync(projects) ? readdirSync(projects) : []);
@@ -31,7 +34,7 @@ const old = new Set(ka("terminal", "list").result.sessions.map((s) => s.id));
 const t0 = Date.now();
 const log = [];
 const note = (kind, detail) => { const e = { t: +((Date.now() - t0) / 1000).toFixed(1), kind, ...detail }; log.push(e); console.log(JSON.stringify(e)); };
-const cmd = `${v.bin ? `export PATH='${v.bin}':"$PATH"; ` : ""}${v.env.map((e) => `export '${e}'; `).join("")}claude --model ${v.model}`;
+const cmd = `${v.bin ? `export PATH='${v.bin}':"$PATH"; ` : ""}${v.env.map((e) => `export '${e}'; `).join("")}claude --model ${v.model} --disallowedTools "SendMessage,ListAgents,PushNotification"`;
 const C = ka("terminal", "create", "--workspace", W, "--name", "coordinator", "--command", cmd).result.id;
 const root = (r) => (r?.programStatus ?? []).find((x) => x.id === "");
 const snap = (id) => ka("terminal", "snapshot", "--workspace", W, "--session", id).result;

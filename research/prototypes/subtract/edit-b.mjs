@@ -1,0 +1,40 @@
+// Exercise the draft-free editor: edit, tab switch, disk change underneath, conflict, overwrite, reload.
+import { readFileSync, writeFileSync } from "node:fs";
+import { open } from "/home/user/kiteline/research/lab/browser.mjs";
+const mobile = process.argv[2] === "mobile";
+const { page, state, close } = await open("subtract-b", { mobile, locale: "en-US" });
+page.on("pageerror", (e) => console.log("PAGEERROR", e.message.slice(0, 300)));
+page.on("dialog", (d) => { console.log("DIALOG", d.type(), d.message()); void d.accept(); });
+const d = state.devices[0];
+const dev = await page.evaluate(async () => (await (await fetch("/api/devices")).json()));
+const deviceId = (Array.isArray(dev) ? dev : dev.devices ?? dev.result ?? [])[0]?.id ?? process.env.DEV;
+const file = d.workspace.path + "/PLAN.md";
+const shot = (n) => page.screenshot({ path: `/tmp/claude-0/s/719184418406/scratchpad/subtract/edit-${mobile ? "m" : "d"}-${n}.png` });
+const at = (f) => page.goto(`${state.origin}/devices/${deviceId}/workspaces/${d.workspace.id}/files?file=${f}`);
+writeFileSync(file, "# Demo\n\nThis is teh plan.\n\n- step one\n- step two\n");
+await at("PLAN.md");
+await page.locator(".cm-content").waitFor();
+const t0 = Date.now();
+await page.getByRole("button", { name: "Edit", exact: true }).click();
+await page.getByText("teh", { exact: false }).last().dblclick({ position: { x: 70, y: 8 } });
+await shot(1);
+await page.locator(".cm-content").press("Control+Home");
+await page.keyboard.type("EDITED ");
+console.log("dirty label", await page.getByText("Unsaved").count());
+// disk changes while editing: the edit must not move
+writeFileSync(file, readFileSync(file, "utf8") + "- agent added this\n");
+await page.waitForTimeout(1500);
+console.log("text kept", (await page.locator(".cm-content").innerText()).split("\n").slice(0, 1));
+await page.getByRole("button", { name: "Save file" }).click();
+await page.waitForTimeout(1200);
+await shot(2);
+console.log("alert", (await page.getByRole("alert").allInnerTexts()).join("|"));
+await page.getByRole("button", { name: "Overwrite the disk version" }).click();
+await page.waitForTimeout(1200);
+console.log("disk", JSON.stringify(readFileSync(file, "utf8")));
+console.log("unsaved after", await page.getByText("Unsaved").count(), "edit button", await page.getByRole("button", { name: "Edit", exact: true }).count());
+// read-only view follows the disk by itself
+writeFileSync(file, "# replaced by agent\n");
+await page.getByText("replaced by agent").waitFor({ timeout: 5000 });
+console.log("follows disk", true, "ms total", Date.now() - t0);
+await close();

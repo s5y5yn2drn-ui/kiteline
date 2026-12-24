@@ -1,6 +1,6 @@
 // Every rule: view(ctx) -> {files, omitted} and mark(ctx, view, paths?) . ctx = {s, snap, wt, now, shared}
 import { createHash } from "node:crypto";
-import { blobs, writeTree, patch, head, mergeBase, treeOf, upstream, git, emptyTree } from "./git.mjs";
+import { blobs, capture, writeTree, patch, head, mergeBase, treeOf, upstream, git, emptyTree } from "./git.mjs";
 const paths = (f) => (f.oldPath && f.oldPath !== f.path && f.status === "R" ? [f.oldPath, f.path] : [f.path]);
 // Move only the displayed files of a tree forward to the displayed content.
 const advance = (s, tree, shown, files) => { const from = blobs(s, tree), to = blobs(s, shown); for (const f of files) for (const p of paths(f)) to.has(p) ? from.set(p, to.get(p)) : from.delete(p); return writeTree(s, from); };
@@ -73,3 +73,11 @@ export class E2 extends A2 { // A2 + contents seen anywhere, folded when seen la
   mark(c, v, files) { super.mark(c, v, files); for (const f of files ?? v.files) for (const p of paths(f)) c.shared.set(this.key(p, v.now.get(p)), c.now); }
 }
 export class D2 extends E2 { id(c) { return `${c.wt}\0${head(c.s.root).ref}`; } } // + one list per branch
+
+export class C2 extends C { start(c) { if (!this.started.has(1)) { this.started.add(1); for (const [p, b] of commitMap(c, c.shared.get("start")) ?? []) this.add(p, b); } } } // C with the declared start
+// Deliberately broken copies of A2: the test must catch each of them.
+export class BadClick extends A2 { mark(c, v, files) { super.mark(c, { ...v, now: blobs(c.s, capture(c.s).tree) }, files); } } // marks what is on disk at the click
+export class BadStart extends A2 { start(c, id = this.id(c)) { if (!this.lists.has(id)) this.lists.set(id, commitMap(c, mergeBase(c.s.root) || head(c.s.root).oid) ?? new Map()); return this.lists.get(id); } } // every worktree declares its own start
+export class BadAbsorb extends A2 { view(c) { const u = upstream(c.s.root); if (u) { const up = blobs(c.s, treeOf(c.s.root, u)), l = new Map(this.start(c)); for (const [p, b] of up) l.set(p, b); this.lists.set(this.id(c), l); } return super.view(c); } } // takes upstream as read
+export class BadOmit extends A2 { view(c) { return { ...super.view(c), omitted: [] }; } } // does not mention what it cannot show
+export class BadFold extends E2 { view(c) { const v = super.view(c); for (const f of v.files) f.folded = f.upstream; return v; } } // hides what equals upstream

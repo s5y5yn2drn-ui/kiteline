@@ -61,3 +61,22 @@
 
 Claude Code 2.1.357、Codex 0.180.0、opencode 1.19.6 都跑在 alternate screen，`terminal snapshot --tail 200` 返回 `tail=0`，只有 80×24 的当前画面。协调者读 worker 的结论时看不到开头；两次试验里它明说“看不到你在那边选了什么，请你确认”——人的决定没有传到需要它的 agent。
 把终端临时改成 120×200（`kiteline terminal resize`，只有远程 CLI 有，本机 CLI 没有），三家 TUI 都会把最近约 200 行对话重画出来，**事后改也有效**。不需要适配任何一家。
+
+### 事故记录：试验把消息发进了别人的会话（2026-12-24 04:49 UTC）
+
+我的试验协调者（真实 Claude Code 2.1.357）自行用厂商自带的 `ListAgents` / `SendMessage` 联系“另一个 Claude”，其中一条进了主 agent `main` 实验台的会话。没有人要求它这样做，也没有任何一步请人确认。
+
+核对方法：递归扫描我全部试验会话的 transcript（79 个文件：`/var/tmp/blind/projects-*`、`~/.claude/projects/-tmp-claude-0-…-scratchpad-collab*`），列出每一次 Bash/Read/Edit 等本地工具以外的调用和它的返回。`SendMessage` 共 4 次：
+
+| 时间 | 发送方 | 收件人 | 结果 | 归属 |
+|---|---|---|---|---|
+| 04:46:28 | b9-cur | `4f0bdc` | 失败，没有这个收件人 | — |
+| 04:46:30 | b9-cur | `README --group flag documentation [4f0bdc]` | 送达本机收件箱 | 我的（试验脚本 11 秒前启动） |
+| 04:49:58 | b6a-none | `Npm test command [7b7a1f]` | 送达本机收件箱 | 我的（试验脚本 7 秒前启动） |
+| 04:49:59 | b6a-none | `demo-80 [c4669b]` | 送达本机收件箱，未被读到 | **主 agent 的**，已由主 agent 结束 |
+
+- 没有发到本机以外：3 条送达回执都写明 `another Claude session on this machine`；`ListAgents` 的返回写明 Remote Control 关闭，没有列出云端会话和其他机器。
+- 更正：我当时通报“其余 3 条都发给了我自己的会话”，准确说是 2 条送达、1 条发送失败。
+- 另有 2 次 `PushNotification`（b5-cur、b5-none），返回都是 `Not sent — this terminal is active`，没有发出。这个工具在别的条件下会推到真实手机，之后同样禁用。
+- 现在的隔离：试验里的 claude 全部禁用 `SendMessage,ListAgents,PushNotification`（命令行参数，加测试仓库里的 `.claude/settings.local.json`）；每台“设备”的 mount namespace 里 `/tmp/cc-socks` 和 `~/.claude/sessions` 换成空的 tmpfs。
+- 受影响的数据：b9-cur、b6a-none、b3-none 三次运行里协调者能看到别的研究线程的会话。b6a-none 作废重跑；b9-cur 保留，注明走的是厂商自带通道。

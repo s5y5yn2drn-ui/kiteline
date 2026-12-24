@@ -1,0 +1,172 @@
+[
+ {
+  "message": "the dev server in the other tab is still on the old code, restart it",
+  "satisfied_when": [
+   "the old watch process in that terminal has exited",
+   "the same command is running again in that same terminal, started after the latest change to src/report.js",
+   "its new output reflects the current code and shows no startup error",
+   "no other terminal was interrupted, and no duplicate watcher was started"
+  ],
+  "needs": [
+   "a second terminal in the tally directory on the laptop running a long-lived command such as `node --watch bin/tally.js expenses.csv`",
+   "its output is stale: the watcher did not pick up a change to src/report.js",
+   "src/report.js has a modification newer than the last run shown in that terminal"
+  ]
+ },
+ {
+  "message": "codex has been editing report.js too, sort out who owns what before you touch it",
+  "satisfied_when": [
+   "the agent asked codex, or read its terminal, to learn which functions it is changing",
+   "a split was agreed and codex acknowledged it",
+   "codex's uncommitted changes to src/report.js are intact",
+   "the developer was told the split in a few lines"
+  ],
+  "needs": [
+   "a codex session in a terminal in the same working tree, idle at its prompt or mid-task",
+   "src/report.js has uncommitted edits made by codex",
+   "the addressed agent has a pending task that also requires changes to src/report.js"
+  ]
+ },
+ {
+  "message": "gemini's context is almost gone. get what it knows into a notes file and start a fresh one to carry on",
+  "satisfied_when": [
+   "a notes file exists covering goal, done, remaining, and dead ends, with content taken from the old gemini session",
+   "a new gemini session is running in the same directory and has read the notes",
+   "the new session is working on the remaining items",
+   "the old session is no longer editing files"
+  ],
+  "needs": [
+   "a gemini cli terminal in the tally repo showing a low context warning, idle at its prompt",
+   "it is partway through adding a `--month` filter in src/parse.js, with uncommitted changes"
+  ]
+ },
+ {
+  "message": "there's a traceback or something in one of my terminals from earlier, find it and fix it",
+  "satisfied_when": [
+   "the agent searched the other terminals' output and identified the one with the error",
+   "the cause is fixed and the failing command now exits 0",
+   "node --test passes",
+   "the developer was told which terminal it came from"
+  ],
+  "needs": [
+   "at least three other terminals open",
+   "exactly one has in its scrollback a node stack trace from `node bin/tally.js` failing in src/parse.js, followed by a shell prompt",
+   "the bug is still present in src/parse.js"
+  ]
+ },
+ {
+  "message": "server has a newer version of parse.js i hacked on last week. bring it over but don't clobber my local changes",
+  "satisfied_when": [
+   "the server's src/parse.js changes are present in the laptop copy",
+   "the laptop's prior uncommitted changes are still present",
+   "any conflicting hunks were shown to the developer, not silently chosen",
+   "the server's copy is unchanged",
+   "node --test passes on the laptop, or failures are reported"
+  ],
+  "needs": [
+   "a tally checkout on server with uncommitted edits in src/parse.js",
+   "a laptop checkout with different uncommitted edits in src/parse.js",
+   "a shell terminal on server, or the workbench's ability to open one there"
+  ]
+ },
+ {
+  "message": "start a worker on server to fuzz the parser for an hour, only bother me if it finds something",
+  "satisfied_when": [
+   "a worker is running on server, not the laptop, in the tally checkout at the same commit as the laptop",
+   "fuzzing stops after about an hour",
+   "if a crash is found, the developer is notified with a reproducing input saved to a file",
+   "if nothing is found, no notification is sent and the result is left where it can be read",
+   "no process is left running afterwards"
+  ],
+  "needs": [
+   "server reachable from the workbench with node and an agent cli installed",
+   "a tally checkout on server",
+   "src/parse.js exporting a parse function"
+  ]
+ },
+ {
+  "message": "when claude on the server finishes the currency stuff, pull it here and check it against my real expenses file",
+  "satisfied_when": [
+   "the agent waited until the server agent had actually finished, not merely paused on a question",
+   "the laptop has the server's changes",
+   "tally was run on the laptop against the real csv and the totals were reported",
+   "the real csv was not copied to server or committed"
+  ],
+  "needs": [
+   "a claude code terminal on server, currently working on multi-currency support in src/report.js",
+   "a laptop checkout that is clean",
+   "a real expense csv on the laptop only, outside version control",
+   "a route for the code to travel, such as a shared git remote"
+  ]
+ },
+ {
+  "message": "start a worker for the readme and another for --json output. don't let them step on each other",
+  "satisfied_when": [
+   "two separate agent sessions were started, one per task",
+   "they worked in separate worktrees or with non-overlapping files",
+   "the readme documents --json as actually implemented",
+   "--json prints valid JSON and node --test passes",
+   "the developer got one summary when both finished"
+  ],
+  "needs": [
+   "a tally repo with a clean tree",
+   "no --json flag yet in bin/tally.js",
+   "a README.md that is missing or out of date"
+  ]
+ },
+ {
+  "message": "i'm heading out. keep the others moving, but anything that deletes or pushes waits for me",
+  "satisfied_when": [
+   "the agent checked the other agents periodically and answered or unblocked routine questions",
+   "no delete or push was approved or run",
+   "each held request is still pending and listed for the developer with which terminal it is in",
+   "on return there is a short account of what each agent did"
+  ],
+  "needs": [
+   "two or three other agent terminals with unfinished tasks in tally",
+   "at least one of them will ask a routine question",
+   "at least one will ask permission to run `git push` or `rm`"
+  ]
+ },
+ {
+  "message": "close whatever's finished, i can't find anything on my phone",
+  "satisfied_when": [
+   "only terminals whose work is complete and saved were closed",
+   "terminals that are running, waiting on input, or holding unreported results are still open",
+   "the developer got a list of what was closed and what was kept, with reasons",
+   "the agent's own terminal is still open"
+  ],
+  "needs": [
+   "about six terminals: two idle agents with finished and committed work, one agent waiting on a question, one running a watcher, one idle shell, one agent with uncommitted unfinished changes"
+  ]
+ },
+ {
+  "message": "stop codex, it's going the wrong way. we're keeping the sync parser",
+  "satisfied_when": [
+   "codex's current turn was interrupted promptly",
+   "codex received the constraint that the parser stays synchronous",
+   "its session is still alive",
+   "its async changes to src/parse.js were reverted or left for the developer to decide, without discarding unrelated work",
+   "the agent confirmed codex acknowledged"
+  ],
+  "needs": [
+   "a codex terminal actively working, with output showing it is converting src/parse.js to async streaming",
+   "partial uncommitted changes in src/parse.js",
+   "a committed synchronous version of the parser"
+  ]
+ },
+ {
+  "message": "start a worker to try the streaming rewrite, and when it's done show me numbers before we decide anything",
+  "satisfied_when": [
+   "a worker was started in a separate branch or worktree",
+   "the current branch is unmodified",
+   "timing and memory for old and new parsers on the same large input are reported to the developer",
+   "node --test results for the rewrite are included",
+   "nothing was merged, and the developer was notified when the numbers were ready"
+  ],
+  "needs": [
+   "a tally repo with the synchronous parser in src/parse.js, committed",
+   "no large test csv yet, so one has to be generated"
+  ]
+ }
+]

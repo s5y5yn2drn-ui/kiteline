@@ -1,6 +1,6 @@
 // Shared primitives of all rules: run git, take a private snapshot, read a complete patch between two trees.
 import { spawnSync } from "node:child_process"; import { existsSync, mkdirSync, rmSync, copyFileSync, statSync } from "node:fs"; import { join } from "node:path";
-export const baseEnv = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_SYSTEM: "/dev/null", GIT_TERMINAL_PROMPT: "0", GIT_EDITOR: "true", GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@example.invalid", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@example.invalid" };
+export const baseEnv = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_SYSTEM: "/dev/null", GIT_CONFIG_COUNT: "2", GIT_CONFIG_KEY_0: "core.fsync", GIT_CONFIG_VALUE_0: "none", GIT_CONFIG_KEY_1: "gc.auto", GIT_CONFIG_VALUE_1: "0", GIT_TERMINAL_PROMPT: "0", GIT_EDITOR: "true", GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@example.invalid", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@example.invalid" };
 export function git(cwd, args, { env, input, ok = [0] } = {}) {
   const r = spawnSync("git", args, { cwd, env: env ?? baseEnv, input, encoding: "utf8", maxBuffer: 1 << 28 });
   if (!ok.includes(r.status)) throw Object.assign(new Error(`git ${args.join(" ")}: ${r.stderr}`), { status: r.status });

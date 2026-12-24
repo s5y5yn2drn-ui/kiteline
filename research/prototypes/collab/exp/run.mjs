@@ -47,6 +47,9 @@ mkdirSync(out, { recursive: true });
 git("checkout", "-qf", "main");
 git("reset", "-q", "--hard", root());
 git("clean", "-qfdx");
+mkdirSync(join(repo, ".claude"), { recursive: true });
+writeFileSync(join(repo, ".claude/settings.local.json"), JSON.stringify({ permissions: { deny: ["SendMessage", "ListAgents", "PushNotification"] } }));
+execFileSync("bash", ["-c", "grep -qx .claude .git/info/exclude || echo .claude >> .git/info/exclude"], { cwd: repo });
 
 const slug = repo.replace(/[^A-Za-z0-9]/g, "-");
 const projects = join(homedir(), ".claude/projects", slug);
@@ -63,7 +66,7 @@ const allowed = [
 const q = (s) => `'${s.replaceAll("'", `'\\''`)}'`;
 writeFileSync(
   join(out, "orch.sh"),
-  `cd ${q(repo)}\n${v.bin ? `export PATH=${q(v.bin)}:$PATH\n` : ""}${v.env.map((e) => `export ${q(e)}\n`).join("")}claude -p --model ${v.model} --output-format stream-json --verbose --permission-mode acceptEdits --allowedTools ${allowed.map(q).join(" ")} ${v.append ? `--append-system-prompt ${q(v.append)}` : ""} < ${q(join(out, "prompt.txt"))} > ${q(join(out, "orch.jsonl"))} 2> ${q(join(out, "orch.err"))}\n`,
+  `cd ${q(repo)}\n${v.bin ? `export PATH=${q(v.bin)}:$PATH\n` : ""}${v.env.map((e) => `export ${q(e)}\n`).join("")}claude -p --model ${v.model} --output-format stream-json --verbose --permission-mode acceptEdits --disallowedTools "SendMessage,ListAgents,PushNotification" --allowedTools ${allowed.map(q).join(" ")} ${v.append ? `--append-system-prompt ${q(v.append)}` : ""} < ${q(join(out, "prompt.txt"))} > ${q(join(out, "orch.jsonl"))} 2> ${q(join(out, "orch.err"))}\n`,
 );
 const t0 = Date.now();
 const created = JSON.parse(

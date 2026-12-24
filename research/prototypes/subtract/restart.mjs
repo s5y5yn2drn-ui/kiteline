@@ -21,7 +21,7 @@ const workspace = device.workspace.id;
 const snapshot = (id) => cli("terminal", "snapshot", "--session", id, "--workspace", workspace, "--tail", "50", "--json");
 const parse = (text) => { try { const v = JSON.parse(text); return v.result ?? v; } catch { return text; } };
 
-const created = parse(cli("terminal", "create", "--workspace", workspace, "--name", "claude", "--command", "claude --model haiku", "--json"));
+const created = parse(cli("terminal", "create", "--workspace", workspace, "--name", "claude", "--command", "claude --model haiku --disallowedTools SendMessage,ListAgents", "--json"));
 const id = created.id ?? created.session?.id ?? created.sessionId;
 console.log("created", id, JSON.stringify(created).slice(0, 200));
 const text = (value) => (value?.screen ?? value?.snapshot?.screen ?? []).map((line) => line.text).join("\n");
