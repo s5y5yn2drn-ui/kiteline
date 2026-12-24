@@ -209,10 +209,94 @@ A 在默认模式下全程**没有一次**权限弹窗，底栏显示 `auto mode
 ### claudecodeui / CloudCLI 1.37.14（端口 8168，独立 HOME；桌面端是普通 tmux 里的 `claude --permission-mode default`）【实测，2026-12-24，手机为 Chromium 模拟】（相关方：continuity、review、collab）
 
 - 安装 81 s、`node_modules` 1.5 GB。首次使用必须填 git 姓名和邮箱，并写进**全局** `git config`（与“尊重本机习惯”相反）。引导页说 “Claude CLI is not authenticated”，而同一环境里 `claude` 能正常工作（我的环境不是普通登录方式，可能是特例）。
-- 优点要承认：外部终端里启动的会话会自动出现在列表里（靠监听转写文件）；手机宽度下，最后总结的 Markdown 排版明显比 49 列的 TUI 好读；从对话到第一个 diff 只要 2 次点按，几个文件上下堆叠，不需要“下一个文件”。Kiteline 同一任务要 5 次。
+- 优点要承认：外部终端里启动的会话会自动出现在列表里（靠监听转写文件）；最后总结的 Markdown 排版更舒服，但并排看（`shots/read-cmp.png`）同类答案在 Kiteline 49 列的原生 TUI 里也完整可读，而且一屏装得更多，差距比我预想的小；从对话到第一个 diff 只要 2 次点按，几个文件上下堆叠，不需要“下一个文件”。Kiteline 同一任务要 5 次。
 - **断点一：看不到在等人。** 终端里 Claude 停在权限确认（hook 时间 1798085666.87），手机上列表是绿点，会话页看起来空闲、可以直接发消息，没有任何“正在等你”的标记。
 - **断点二，最严重：从手机发话会把一个会话悄悄劈成两个。** 终端仍停在权限确认时，我从手机发了一句。CloudCLI 另起一个进程恢复同一会话并回答了；终端里的 Claude 毫不知情，仍在等待。随后在终端批准，转写文件里同一个父节点 `556d0f39` 出现两个子节点：`04:15:24 entrypoint=claudecodeui` 和 `04:15:50 entrypoint=cli`。手机页面把两条分支按时间拼成一段连续对话，**显示了一段任何一个 agent 都没有经历过的历史**。
   - 再验一次：对该会话 `claude -p --resume … --fork-session`，问“我是否让你回答过 pong”，答 **No**；问“你是否报告过 git stash 与 npm test 的结果”，答 **Yes**。也就是说手机上那段对话仍显示在页面里，但 agent 已经不记得。若我在手机上做的是一个真实决定，它就这样丢了【实测，一次】。
   - 上游知道这个问题：d1b09330（2026-09-28，修 #1148）写明 “the app renders a conversation the model was never sent”，并照着 CLI 的恢复规则重写了 141 行分支选择。我用的 1.37.14 已包含这个修复，重新载入页面后两条分支仍然混在一起【实测】。修复只处理同一父节点下两个**用户提示**的分叉；这里是“用户提示”对“工具结果”，没有覆盖【推断，依据提交说明】。这正是“读转写文件来重建对话”的长期代价：每个 CLI 的内部恢复规则都要跟着抄一遍。
 - HAPI 的做法（杀掉 TUI、换成 stream-json）与 CloudCLI 的做法（并行恢复同一会话）是同一个问题的两种代价：只要手机端不是同一个终端，就必须在“夺走”和“分叉”之间选。Kiteline 的手机端就是那个终端，不存在这个选择。
 - 顺带一例：Haiku 为确认失败是否早已存在，自己跑了 `git stash -q && npm test; git stash pop`。两个 agent 共用一个工作树时，这几秒里另一个 agent 的改动会从磁盘上消失。任何“这一轮改了什么”的快照都不能在这种窗口里拍。（review、collab）
+
+## 与上一轮成果的关系（2026-12-24 读完 prior/ 之后）
+
+prior/ 两份报告以读源码为主，写于 11-10 与 12-06；下面只写它们没有、或被新证据改变的部分。
+
+| 旧结论 | 现在的证据 | 处理 |
+| --- | --- | --- |
+| “收到通知后两秒内批准是用户最在意的体验”（survey 第 3 项） | Claude 交互会话自 2.1.283 默认 auto；App Store 358 条较长五星评价里提到通知的只有 14 条；有人写的是反面：“C'est usant de devoir allow chaque commande… rester derrière le téléphone pendant 3h à appuyer sur Allow”（Orca 3★ fr 2026-11-13） | **推翻**：不应以审批为中心设计手机端 |
+| C1（ping/pong 判活）做完后“解锁后几秒内显示断开或已经重连” | 已进 main；实测旧路径变黑洞时 **11.6–12.0 s** 才恢复，短时间内第二次断线则不再自动恢复（见下一节） | 目标没有达到，且有一个新缺口 |
+| “尺寸由另一客户端决定时的提示：有人反映桌面变窄再考虑” | 我自己的实跑遇到；Moshi 用户同样抱怨 “when exiting the phone, layout on Mac or iPad does not reset”（3★ de 2026-09-02） | 触发条件已满足 |
+| Tern“闭源、闭测” | 已在 github.com/stencil-hq/tern 开源，1.0 于 12 月发布，可以装、可以读 | 旧描述过时 |
+| hapi/CloudCLI “一键审批”等能力的代价只算了代码量 | 实跑发现两者在手机上发话时，一个杀掉原终端，一个把会话劈成两支 | 见 HAPI、CloudCLI 两节 |
+
+## 手机用户最常抱怨什么：App Store 评价【他人说法，公开 RSS，2026-12-24 抓取】（相关方：continuity、attention、review）
+
+范围：10 个手机客户端（Moshi、Happy、Herdr、Orca、T3 Code、Rex、Paseo、Happier、Heeler、Vicoa），14 个地区，共 726 条。批评性评价取 4 星及以下且正文超过 50 字符的 128 条，按多语言关键词粗分类，一条可属多类，**没有逐条人工复核**。脚本 `scratchpad/field/rev.py`、`cls.py`。
+
+| 类别 | 条数 / 128 |
+| --- | --- |
+| 连接、断线、恢复、配对 | 27 |
+| 适配 agent 出错（Codex 不显示、权限点不动、命令崩溃等） | 27 |
+| 价格 | 23（21 条来自 Moshi） |
+| 输入（键盘、粘贴、按键栏、听写） | 22 |
+| 看不清或布局错 | 21 |
+| 隐私 | 6 |
+
+五星且较长的 358 条里：提到终端/ssh/tmux 77，多家 agent 50，不在电脑前 50，多台机器 26，聊天 20，通知 14，**diff 或代码审阅 7**。
+
+原话（评价标题或日期可在商店检索）：
+- 断线：Moshi 1★ us 2026-09-07 “Why use mosh when it disconnects more often than ssh???… Just minimizing and reopening the terminal is enough”。Moshi 1★ kr 2026-09-28 “업데이트 될수록 불필요한 기능(좌측 에이전트 화면은 도대체 왜 있는건가요?…) 추가되고 기본적인 connection 이나 io 입력이 멈추는”，即“不断加没用的功能（左边那个 agent 列表到底有什么用），基本的连接和输入却常停住”。Orca 1★ de 2026-10-11 “it just disconnects so often mid session… unusable like this”。
+- 自绘界面替换终端：Orca 2★ jp 2026-07-25 “突然独自のUIに差し替えられた…ステータスラインやエージェントの状態などが不透明になり突然使い物にならなくなった”，即“突然换成自绘界面，自己定制的状态栏看不到了，一下子没法用”。
+- 反例，喜欢聊天界面：Moshi 4★ jp 2026-08-08 “チャットモードから離れたくない”（不想离开聊天模式）。
+- 接管冲突：Moshi 4★ us 2026-04-30 “it does take over your approval prompt… you can't approve locally until it times out from your device”。
+- 不经同意装 hook：Moshi 1★ us 2026-12-02、2026-10-24（后者指 hook 把提示词片段传到开发者服务器）。Happy 1★ us 2026-04-16 与 T3 1★ us 2026-11-24 都因遥测离开。
+
+读法：**手机端的胜负在“回来时是不是马上能用”和“能不能顺手打字”，不在通知和审批，也没有人因为能在手机上看 diff 而给五星。** 偏差：App Store 只有 iOS，愿意写评价的人不代表重度用户，Kiteline 也没有原生应用。
+
+## 新的外部事实与历史（补齐第一轮遗漏）
+
+### Orca：三个月里从“终端优先”变成“聊天优先”，再变成“bot 优先”【源码：git log，`GIT_NO_LAZY_FETCH=1`】
+
+| 月份（2026） | 提交 | 标题含 chat | 其中 fix/perf/revert | 含 bot | 含 terminal/pty |
+| --- | --- | --- | --- | --- | --- |
+| 08 | 2055 | 71 | 56 | 1 | 327 |
+| 09 | 2477 | 263 | 177 | 1 | 297 |
+| 10 | 6148 | 711 | 338 | 0 | 706 |
+| 11 | 8439 | 1118 | 646 | 544 | 605 |
+| 12（至 24 日） | 10120 | 1321 | 1017 | 890 | 744 |
+
+- 10-30 Chat UI 离开实验（76cf164cf96），11-18 新用户默认 Chat（65363a00d15）。README 首句现在是 “Bots inside your agent IDE.”
+- **这是反对 Kiteline“终端为核心”的最强外部证据**：样本里最大的一家用默认值投了票。反面证据：它为此 12 月的 chat 提交里 77% 是修补；用户最高票的 30 条需求里，最多的一类是 IDE 能力（内嵌 VS Code +75、LSP +62/+48/+47、编辑器键位 +38、跳转定义 +37、blame +37），其次是多账号（+66/+47/+42/+36）和多仓库（+124/+47/+46），最高单条是多窗口 +153；“Chat-based UI” 只有 +31。顺着票走会走向 IDE。
+- 多仓库 diff 是 Orca 用户第二想要的东西，Kiteline 按仓库发现的 Git 面板已经在这个位置上（相关方：review）。
+
+**测试的一次大清理和反弹**（相关方：subtract）。2cffdeda72c（2026-11-21）一次删掉 6,023 个测试文件里约 93%，并在 AGENTS.md 写下 “**Tests are the exception.** Prove a change by running it… not by committing a test”。我按文件树逐日数（文件名含 .test./.spec./.e2e.）：
+
+| 时点 | 测试文件 | 代码文件 |
+| --- | --- | --- |
+| 11-01 | 16,218 | 39,853 |
+| 清理提交之前 / 之后（11-22 UTC） | 6,047 / **423** | — |
+| 11-24 | 945 | — |
+| 11-27 | 1,633 | — |
+| 12-01 | 2,537 | 36,103 |
+| 12-12 | 6,106 | 43,151 |
+| 12-24 | **8,680** | 49,108 |
+
+规则一直还在（AGENTS.md:16），测试 32 天里仍涨到清理后的 20 倍，超过清理之前。由 agent 写的代码库里，“少写测试”只写成规矩拦不住。Kiteline 现在测试约 7.8 万行，与 `packages/*/src` 约 7.7 万行相当，且 AGENTS.md 要求 “Add focused behavior tests for changed contracts”。【推断】独自维护要控制的是增量的机制（谁有权加、何时过期），不是一次大扫除。
+
+### 其他
+- **Orca 无头服务器可以跑**：`orca-server-linux-x64.tar.gz` 60 MB，解开 185 MB，`orca-ide serve --port 8167 --bind 127.0.0.1` 十几秒就绪，空闲约 520 MB 内存。Linux 上没有浏览器客户端时只能由桌面版或手机配对使用，本机没有图形桌面，**没有跑同一任务**。
+- Orca 的人类决定点：`orchestration gate-create --question … --options`、`ask` 默认立即返回 `pending: true`。d9348ff5290（11-27）修的是“两个答案互相覆盖”，现在第一个答案有效，后来的不同答案报 `answer_conflict`。（collab）
+- 名单外出现的“回来时帮我接上”动向，都在最近两周：Ovis a0a3b804f（12-20）把各家 agent 自己的 recap 摆到消息框上方；Orca 2622d555979（12-23）把离开期间的更新折成一行一条；Ovis 08cdc15a8（12-23）给二十来个“没人数过的功能”补计数，因为 “Which features to keep should follow from what people do with them”。
+- 更正：Codex 手机控制支持 iOS **和 Android**，主机须是装了桌面版的 Mac 或 Windows，不能从 CLI 设置；Cursor 的手机文档现名 “Grok Build”，明确没有编辑器、终端和文件浏览。
+- HN 44878650（Omnara 发布帖）stavros 44881578：“My problem isn't running the agents, I have an SSH terminal that supports tabs on my phone. **My problem is QAing and reviewing the code all these agents write, and none of these tools solves that.**”（review）与上面“五星评价几乎不提 diff”合起来读：需求被说出来了，但还没有人做到让人因此留下。
+
+## 别的行业怎样监督许多并行的过程（相关方：attention、review）
+
+只留下能改变设计判断的，且注明证据强度。
+
+1. **一人多无人机：瓶颈是重新建立状况，不是批准。** Cummings 与 Mitchell（IEEE TSMC-A 38(2), 2008，摘要，**未读到全文**）：把等待时间算进模型后，一人能管的数量最多下降 67%，主因是失去状况认知；换成“只在例外时介入”的高度自动化后，这一项仍让容量下降 36%。对应到现在：auto mode 就是“例外管理”，它减少了批准，但“回来之后弄清楚发生了什么”的成本还在。来源：dspace.mit.edu/handle/1721.1/90280（检索摘要）。
+2. **空管的纸质进程单：飞机的状态归雷达，“我还欠它什么”归纸条。** 管制员用错开摆放的方式标出要处理的，用递交纸条转移责任。Mackay（TOCHI 2000）四个月田野研究的结论是好几次自动化尝试因此失败。Kiteline 的 OSC 7501 是雷达，没有任何东西代表纸条：程序报 done 之后，“我看过了”“我还没决定”“这个留到晚上”都无处可放。
+3. **ICU 报警**：儿科病房视频研究里可行动的报警不到 1%，之前无效报警越多，响应越慢（Bonafide 等，JAMA Pediatr 2017；PSNet 摘要），也有研究没有重复出短期效应。说明状态不能多报，不说明该用什么形式。
+4. **通知分批**：Fitz 等 2019（237 人，约两周，自报）一天三批最好，每小时一批几乎无益，**全部关掉反而更焦虑**。支持“回来时一次看完”，不支持“完全不提醒”。
+
+来源链接：[MIT DSpace](https://dspace.mit.edu/handle/1721.1/90280)、[Mackay PDF](https://www.lri.fr/~mackay/pdffiles/TOCHI2000.SaferPaper.pdf)、[PSNet](https://psnet.ahrq.gov/issue/video-analysis-factors-associated-response-time-physiologic-monitor-alarms-childrens-hospital)、[Fitz 2019](https://scholars.duke.edu/publication/1402953)。

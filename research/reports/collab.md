@@ -43,3 +43,21 @@
 真实交互式 Claude（haiku）当协调者，按现有 guide 派一个 worker，worker 需要人做一个产品决定。脚本扮演的人 30 秒后在 worker 终端里回答。四次全部：协调者看到 `blocked` 后告诉用户“去那个终端回答，我会继续等”，随即结束回合，**没有留下任何等待**。worker 完成后协调者一直不醒，评审和结论从未发生。人必须再回去戳它一次。数据：`scratchpad/collab/runs/live-dec-guide-{1..4}`。
 
 这正是 Orca v3、hapi waitForReply、`ovis sdk follow` 三家在 2026-10 到 12 月各自花大力气解决的同一个问题：**唤醒**。
+
+### 唤醒对照（live.mjs，真实 Claude haiku 协调者 + worker，worker 有一个必须由人回答的产品问题；人 30 秒后作答）【实测】
+
+| 条件 | 次数 | 协调者最后完成评审 | 人的操作 | 总时长 |
+|---|---|---|---|---|
+| 现有 guide | 4 | 0/4（答应等，但没有在等） | 2 次后仍需再戳 1 次 | 不收尾 |
+| **现有 guide 只加一条规则（10 行）**，其余一字不改 | 4 | 4/4 | 2–3 | 96–161 s |
+| 短 guide + `prompt`，要求“结束回合前先在后台留一个 `terminal wait`” | 3 | 3/3 | 2 | 86–93 s |
+| 短 guide + `prompt --wake`（状态变化时向协调者终端条件注入一行） | 3 | 3/3 | 2 | 88 s |
+
+- 机制【实测】：Claude Code 的后台 shell 退出会自动开新一轮；**Codex 0.180.0 不会**（后台终端 45 s 后结束，假端点没有收到任何新请求，状态仍是 `done`）；Gemini CLI、opencode 默认前台阻塞到命令结束。
+- typed wake 能唤醒 Codex【实测】，但**会把用户没写完的草稿和通知一起提交**【实测，collab/wt.sh】。`--if-input` 防不住：草稿早于基线时条件仍成立；而且本机 tmux 与 `terminal attach` 的输入根本不计数（docs/design/terminal.md:160）。这是协议上补不上的洞，等于 Orca 那 15 条 hold 理由里第一条。→ **否定 typed wake 作为默认机制。**
+- 重发 Enter 的顾虑（会不会误交 Claude 放在输入框里的建议，如 `❯ commit this`）【实测 1 次】：空输入框上的 Enter 没有提交建议，这一条不成立。
+
+### 发现 3：agent 互相“看”只能看到 24 行【实测】
+
+Claude Code 2.1.357、Codex 0.180.0、opencode 1.19.6 都跑在 alternate screen，`terminal snapshot --tail 200` 返回 `tail=0`，只有 80×24 的当前画面。协调者读 worker 的结论时看不到开头；两次试验里它明说“看不到你在那边选了什么，请你确认”——人的决定没有传到需要它的 agent。
+把终端临时改成 120×200（`kiteline terminal resize`，只有远程 CLI 有，本机 CLI 没有），三家 TUI 都会把最近约 200 行对话重画出来，**事后改也有效**。不需要适配任何一家。

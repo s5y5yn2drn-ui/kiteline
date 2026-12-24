@@ -71,6 +71,12 @@ Kiteline 是以原生终端为核心的自托管个人 AI 开发工作台。我�
 - 用户现在还读 diff 吗？没有直接证据。旁证：512 个提交全部线性、没有合并提交；12-12、12-13 刚加了分支对比、worktree 登记、diff 行意见，说明他仍在为逐行审阅投入。（review）
 - “没看过的”基准怎样做到绝不静默漏看？（review，第 2 轮）
 
+- Claude Code 自带跨会话发现与消息（collab 报告自 2.1.224 起），厂商自带的协作通道与 Kiteline 的 terminal send/wait 是什么关系？只限同一厂商，这恰好是 Kiteline 的空间，还是会让它失去意义？（collab、field）
+
+## 事故记录
+
+- 2026-12-24 04:49：collab 试验里的 Claude 用自带的 SendMessage 误发一条消息到主 agent 实验台的会话 a62e2ae0。该会话没有读到就已由主 agent 结束，demo 仓库无改动。隔离要求已写入 BRIEF。
+
 ## 各线结论
 
 ### review 第 1 轮（2026-12-24）

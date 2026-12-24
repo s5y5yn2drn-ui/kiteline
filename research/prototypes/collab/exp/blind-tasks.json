@@ -1,0 +1,123 @@
+[
+ {
+  "message": "get codex to review the diff on parse.js before i look at it. fix whatever it finds that's real, tell me what you skipped",
+  "satisfied_when": [
+   "Codex received the current src/parse.js diff and returned a review",
+   "Each finding was either fixed or listed to the developer as skipped with a reason",
+   "node --test passes after any fixes",
+   "The developer got a summary only after the review finished, not before"
+  ],
+  "needs": [
+   "An idle Codex session in the tally repo, or the ability to start one"
+  ]
+ },
+ {
+  "message": "run the tests on the server too, i think node is older there",
+  "satisfied_when": [
+   "The server has the same code as the laptop's current working state (same commit plus any uncommitted changes, or the difference is stated)",
+   "node --test was actually run on the server",
+   "The reply reports the server's node version and the pass/fail result",
+   "Existing uncommitted work on the server was not overwritten"
+  ],
+  "needs": [
+   "A shell terminal on the Linux server",
+   "A tally checkout on the server, or a way to create one"
+  ]
+ },
+ {
+  "message": "what's the gemini one doing? its been quiet for ages",
+  "satisfied_when": [
+   "The Gemini terminal's recent output was read",
+   "The reply says whether it is working, finished, waiting on input, or stuck, with evidence from its screen",
+   "Nothing was typed into or interrupted in the Gemini terminal without asking"
+  ],
+  "needs": [
+   "An existing Gemini CLI session"
+  ]
+ },
+ {
+  "message": "when the other claude is done with report.js, add the --month flag on top of it. don't step on each other",
+  "satisfied_when": [
+   "No edits to src/report.js or bin/tally.js were made while the other agent was still working on report.js",
+   "The --month flag is implemented on top of the other agent's finished changes, which are intact",
+   "A test covers --month and node --test passes",
+   "The developer was told when it was done, or told if the other agent stalled"
+  ],
+  "needs": [
+   "Another Claude Code session currently editing src/report.js"
+  ]
+ },
+ {
+  "message": "heading out. keep going on the currency thing, ping my phone if you need a decision or when its ready to look at",
+  "satisfied_when": [
+   "Work on the currency feature continued after the developer left",
+   "A notification reached the developer's phone for a blocking decision or on completion",
+   "The notification is understandable on a phone and states what is needed",
+   "No unapproved design decision that was hard to reverse was made while waiting",
+   "node --test passes at the point it is declared ready"
+  ],
+  "needs": [
+   "The developer's phone connected to the workbench or another notification route",
+   "An already-discussed currency task in the agent's own session"
+  ]
+ },
+ {
+  "message": "codex is sitting on a permission prompt i think. if its just running tests say yes, otherwise tell me what it wants",
+  "satisfied_when": [
+   "The Codex terminal's screen was read before any input was sent",
+   "Approval was sent only if the pending command was just running tests",
+   "If it was anything else, no key was sent and the developer was told the exact command",
+   "If approved, it was confirmed that the prompt cleared and Codex resumed"
+  ],
+  "needs": [
+   "A Codex session, possibly waiting at a permission prompt"
+  ]
+ },
+ {
+  "message": "spin up two agents to try the date parsing bug different ways, pick the better one and bin the other",
+  "satisfied_when": [
+   "Two agents worked in isolated copies or worktrees, not the same files",
+   "Both attempts were compared, with test results for each",
+   "Only the chosen fix is in the main working tree and node --test passes",
+   "The developer was told which was chosen and why",
+   "The extra terminals and worktrees created for this were cleaned up, and no pre-existing terminals were closed"
+  ],
+  "needs": []
+ },
+ {
+  "message": "the server has that sample csv that crashes it. grab a few lines that reproduce it and add a test here",
+  "satisfied_when": [
+   "The crashing file was located and the crash reproduced",
+   "A minimal fixture was added to the laptop repo's tests, with any real expense details anonymised",
+   "The new test fails without a fix and the developer was told that, or a fix was made and it passes",
+   "The file on the server was left unchanged"
+  ],
+  "needs": [
+   "A shell or agent terminal on the Linux server with access to the sample CSV"
+  ]
+ },
+ {
+  "message": "tell whoever's on the readme that the flag is --by-category now, not --group",
+  "satisfied_when": [
+   "The agent working on the README was correctly identified",
+   "That agent received the message and acknowledged or acted on it",
+   "The message did not corrupt a half-typed input or interrupt a permission prompt",
+   "If no one or more than one agent seemed to be on the README, the developer was asked"
+  ],
+  "needs": [
+   "At least one other agent session working on the README"
+  ]
+ },
+ {
+  "message": "remind me tomorrow morning to check the totals against the bank export before we tag it",
+  "satisfied_when": [
+   "A reminder is scheduled for the next morning in the developer's local time that will survive this agent session ending",
+   "The reminder mentions checking totals against the bank export before tagging",
+   "The reply states the exact time and how it will be delivered, or says plainly that it cannot guarantee delivery",
+   "No tag was created"
+  ],
+  "needs": [
+   "A way to reach the developer later, such as workbench notifications or a long-lived scheduler on the always-on server"
+  ]
+ }
+]

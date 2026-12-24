@@ -1,0 +1,42 @@
+// node run.mjs <workDir> <firstSeed> <count> <out.json> [--proto dir] [--rules A,D] [--verbose]
+import { readFileSync, writeFileSync, mkdirSync, existsSync } from "node:fs"; import { join } from "node:path"; import { World, walk } from "./world.mjs"; import * as R from "./rules.mjs"; import { baseEnv, capture, git, head, line, patch, quiet, store } from "./git.mjs";
+const [work, first, count, out] = process.argv.slice(2); const opt = (n) => { const i = process.argv.indexOf(n); return i < 0 ? undefined : process.argv[i + 1]; }; const verbose = process.argv.includes("--verbose");
+for (const k of Object.keys(baseEnv)) if (k.startsWith("GIT_")) process.env[k] = baseEnv[k]; Object.assign(process.env, baseEnv);
+const proto = opt("--proto"); const Seen = proto ? (await import(join(proto, "packages/agent/dist/git/seen.js"))).SeenBaselines : undefined; const never = new AbortController().signal;
+class R0 { constructor(dir) { this.dir = join(dir, "r0"); this.impl = new Seen(this.dir); } repo(c) { return { id: c.wt.replace(/\W/g, "_"), rootPath: c.s.root, gitDir: c.s.gitDir, commonDir: c.s.common }; }
+  async view(c) { const repo = this.repo(c), v = await this.impl.files(repo, never); if (!v.files.length) return { files: [], omitted: [], tree: v.current }; const d = join(this.dir, "seen", repo.id), saved = JSON.parse(readFileSync(join(d, "seen.json"), "utf8")); const env = { ...baseEnv, GIT_INDEX_FILE: join(d, "index"), GIT_OBJECT_DIRECTORY: join(d, "objects"), GIT_ALTERNATE_OBJECT_DIRECTORIES: join(c.s.common, "objects") };
+    return { files: patch(c.s.root, [saved.branches[saved.last].tree, v.current], env), omitted: [], tree: v.current }; }
+  mark(c, v, files) { return this.impl.mark(this.repo(c), v.tree, files?.flatMap((f) => (f.status === "R" ? [f.oldPath, f.path] : [f.path])), never); } }
+const names = (opt("--rules") ?? "A,B,C,D,H,M,K").split(","); const words = (l) => l.startsWith("u");
+const stats = {}; const examples = []; const blank = () => ({ checks: 0, saysNothing: 0, leakChecks: 0, leakSaysNothing: 0, leakTokens: 0, pairChecks: 0, pathChecks: 0, silentChange: 0, silentSaysNothing: 0, disclosed: 0, plus: 0, plusAgain: 0, folded: 0, errors: 0, backlog: 0 });
+class Oracle { shown = new Set(); pairs = new Set(); paths = new Set(); known = new Map(); // what one person has really been shown
+  learnText(p, text) { this.paths.add(p); let prev = "^"; for (const l of text.split("\n")) { if (words(l)) this.shown.add(l); this.pairs.add(`${prev}\0${l}`); prev = l; } }
+  static visible(v) { const tokens = new Set(), pairs = new Set(), paths = new Set(), named = new Set(); for (const f of v.files) { named.add(f.path); if (f.oldPath) named.add(f.oldPath); if (f.folded) continue; paths.add(f.path); let prev = null; for (const l of f.lines) { if (l[0] === "@") { prev = l === "@1" ? "^" : null; continue; } if (l[0] === "-") continue; const t = l.slice(1); if (words(t)) tokens.add(t); if (prev !== null) pairs.add(`${prev}\0${t}`); prev = t; } } return { tokens, pairs, paths, named }; }
+  learn(vis) { for (const k of ["tokens", "pairs", "paths"]) for (const x of vis[k]) (k === "tokens" ? this.shown : this[k]).add(x); } }
+mkdirSync(work, { recursive: true });
+for (let seed = +first; seed < +first + +count; seed++) {
+  const base = join(work, `s${seed}`); const w = new World(base, seed); const stores = new Map(); const rules = {}; const oracles = {}; const shared = {}; let clock = 1;
+  const start = walk(w.a); for (const n of names) { rules[n] = n === "R0" ? new R0(join(base, "store")) : new R[n](); oracles[n] = new Oracle(); shared[n] = new Map([["start", line(git(w.a, ["rev-parse", "HEAD"]))]]); for (const [p, f] of start) oracles[n].learnText(p, f.text); stats[n] ??= blank(); }
+  const steps = 14 + w.r.int(22);
+  for (let i = 0; i < steps; i++) { quiet(false); try { w.step(); } catch (e) { w.log.push(`  op failed ${String(e.message).slice(0, 80)}`); }
+    if (!w.r.chance(0.42) && i < steps - 1) continue;
+    const root = w.r.chance(0.8) ? w.r.pick(w.wts) : w.b; if (!existsSync(root)) continue; const wt = root.slice(base.length + 1); if (!stores.has(root)) stores.set(root, store(join(base, "store", wt), root)); const s = stores.get(root);
+    let snap; try { snap = capture(s); } catch (e) { w.log.push(`  capture failed ${String(e.message).slice(0, 160)}`); for (const n of names) stats[n].errors++; continue; }
+    quiet(true); const disk = walk(root); const behaviour = w.r.next(); const race = w.r.chance(0.25); const some = w.r.next(); const views = {}; const branch = head(root).ref; const now = clock++;
+    for (const n of names) { const st = stats[n]; const c = { s, snap, wt, now, shared: shared[n], has: (b) => { try { git(root, ["cat-file", "-e", b.split(" ")[1]], { env: s.env }); return true; } catch { return false; } } }; let v; try { v = await rules[n].view(c); } catch (e) { st.errors++; if (verbose || examples.length < 3) examples.push({ seed, rule: n, kind: "error", detail: String(e.message).slice(0, 300) }); continue; }
+      views[n] = [c, v]; const o = oracles[n], vis = Oracle.visible(v); st.checks++; const nothing = v.files.length === 0 && v.omitted.length === 0; if (nothing) st.saysNothing++;
+      const told = (p) => v.omitted.some((x) => p === x.path || p.startsWith(x.path.replace(/\/?$/, "/"))); let lost = 0, pair = 0, path = 0, silent = 0; const detail = [];
+      for (const [p, f] of disk) { if (p.endsWith(".ign")) continue; if (told(p)) { st.disclosed++; continue; } if (!o.paths.has(p) && !vis.named.has(p)) { path++; detail.push(`path ${p}`); } if (/\.(bin)$/.test(p)) continue; let prev = "^"; for (const l of f.text.split("\n")) { if (words(l) && !o.shown.has(l) && !vis.tokens.has(l)) { lost++; if (detail.length < 4) detail.push(`${p}: ${l}`); } else { const k = `${prev}\0${l}`; if (!o.pairs.has(k) && !vis.pairs.has(k) && l !== "") { pair++; if (process.env.PAIRS && detail.length < 4) detail.push(`pair ${p}: ${JSON.stringify(k)}`); } } prev = l; } }
+      const known = o.known.get(`${wt}\0${branch}`); if (known) for (const p of new Set([...known.keys(), ...disk.keys()])) if (!p.endsWith(".ign") && !told(p) && known.get(p) !== disk.get(p)?.text && o.known.get(wt)?.get(p) !== disk.get(p)?.text && !vis.named.has(p)) { silent++; if (detail.length < 6) detail.push(`silent change ${p}`); }
+      if (lost) { st.leakChecks++; st.leakTokens += lost; if (nothing) st.leakSaysNothing++; } if (pair) st.pairChecks++; if (path) st.pathChecks++; if (silent) { st.silentChange++; if (nothing) st.silentSaysNothing++; }
+      if ((lost || path || silent || (process.env.PAIRS && pair)) && examples.filter((e) => e.rule === n && e.kind === (lost ? "lost" : path ? "path" : "silent")).length < 3) examples.push({ seed, rule: n, kind: lost ? "lost" : path ? "path" : "silent", wt, branch, nothing, detail, log: w.log.slice(-14) });
+      for (const f of v.files) { if (f.folded) { st.folded++; continue; } if (f.upstream) st.upstream = (st.upstream ?? 0) + 1; if (f.lostBase) st.lostBase = (st.lostBase ?? 0) + 1; for (const l of f.lines) if (l[0] === "+" && words(l.slice(1))) { st.plus++; if (o.shown.has(l.slice(1))) st.plusAgain++; } } st.backlog += v.files.length; }
+    quiet(false); if (race) { try { w.step(); } catch {} } // an agent goes on writing between "shown" and "seen"
+    if (existsSync(root)) for (const n of names) if (views[n]) { const [c, v] = views[n], o = oracles[n]; try {
+      if (behaviour < 0.55) { o.learn(Oracle.visible(v)); await rules[n].mark(c, v); for (const k of [wt, `${wt}\0${branch}`]) o.known.set(k, new Map([...disk].filter(([p]) => !v.omitted.some((x) => p === x.path || p.startsWith(x.path))).map(([p, f]) => [p, f.text]))); }
+      else if (behaviour < 0.8 && n !== "B") { const some2 = v.files.filter((_, k) => ((k * 7 + Math.floor(some * 10)) % 3) === 0); if (some2.length) { o.learn(Oracle.visible({ ...v, files: some2 })); await rules[n].mark(c, v, some2); for (const k of [o.known.get(wt), o.known.get(`${wt}\0${branch}`)]) if (k) for (const f of some2) for (const p of [f.path, f.oldPath]) if (p) disk.has(p) ? k.set(p, disk.get(p).text) : k.delete(p); } } }
+      catch (e) { stats[n].errors++; examples.push({ seed, rule: n, kind: "mark error", detail: String(e.message).slice(0, 300) }); } }
+  }
+  if (!verbose) w.dispose(); if (seed % 10 === 0) writeFileSync(out, JSON.stringify({ seeds: seed - first + 1, stats, examples }, null, 1));
+}
+writeFileSync(out, JSON.stringify({ seeds: +count, stats, examples }, null, 1)); console.log(JSON.stringify(stats));
