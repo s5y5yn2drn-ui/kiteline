@@ -34,8 +34,16 @@ Kiteline 是以原生终端为核心的自托管个人 AI 开发工作台。我�
 
 ## token 台账（按完成通知里的用量累计；目标 ≥ 2400 万）
 
-| 子 agent | 轮次 | 累计 |
-| --- | --- | --- |
+| 子 agent | 负责的大问题 | SendMessage 的 to | 轮次 | 累计 token |
+| --- | --- | --- | --- | --- |
+| continuity | 会话的命与原生终端 | ac36ee643969203fa | 1 进行中 | 0 |
+| attention | 注意力与决策 | a09cd3c4d41946a77 | 1 进行中 | 0 |
+| review | 审阅与验收 | a5c092e128577aa9f | 1 进行中 | 0 |
+| collab | 人与多 agent 协作 | a17e1c79c7862df50 | 1 进行中 | 0 |
+| subtract | 减法与长期维护 | abd3e734d6c6622a4 | 1 进行中 | 0 |
+| field | 对标实跑与用户声音 | ae106f2edd0f84df9 | 1 进行中 | 0 |
+
+共同约定见 `research/lab/BRIEF.md`。每轮：读报告，挑最重要也最可疑的结论亲自复核，再用 SendMessage 追问同一个子 agent。
 
 ## 主 agent 的初始判断（派工前写下，等待被推翻）
 
