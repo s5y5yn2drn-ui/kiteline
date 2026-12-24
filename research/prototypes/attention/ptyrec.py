@@ -5,7 +5,7 @@ Session(name, argv, cwd, env, tmux=True) -> .key/.text/.wait_* ; writes <out>/<n
   {"t":sec,"k":"o","d":<raw output>}  {"t","k":"i","d":<input>}  {"t","k":"p",...process sample}
   {"t","k":"g","s":<ground-truth state>,"why":...}  {"t","k":"m", ...note}
 """
-import json, os, re, subprocess, threading, time, codecs, signal
+import json, os, re, shlex, subprocess, threading, time, codecs, signal
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../.."))
 TMUX = os.path.join(ROOT, "dist/native/bin/tmux")
@@ -22,6 +22,7 @@ set -g mouse on
 set -g allow-passthrough off
 set -g program-status {ps}
 set -g set-clipboard external
+set -g focus-events {fe}
 """
 
 def unesc(b: bytes) -> bytes:
@@ -43,7 +44,7 @@ def proc_table():
     return t
 
 class Session:
-    def __init__(self, name, argv, cwd, env, out, cols=120, rows=36, program_status="on", sample=0.25):
+    def __init__(self, name, argv, cwd, env, out, cols=120, rows=36, program_status="on", sample=0.25, focus_events="off"):
         self.name = name
         self.dir = f"/tmp/kla-{os.getpid()}-{name}"[:80]
         os.makedirs(self.dir, exist_ok=True)
@@ -54,12 +55,12 @@ class Session:
         self.buf = bytearray()
         self.last_out = 0.0
         conf = self.dir + "/conf"
-        open(conf, "w").write(PRESET.format(cols=cols, rows=rows, ps=program_status))
+        open(conf, "w").write(PRESET.format(cols=cols, rows=rows, ps=program_status, fe=focus_events))
         env = dict(env, TERMINFO_DIRS=TERMINFO + ":/usr/share/terminfo:")
         env.pop("TMUX", None)
         self.env = env
         subprocess.run([TMUX, "-S", self.sock, "-f", conf, "new-session", "-d", "-x", str(cols), "-y", str(rows),
-                        "-c", cwd, "sleep 0.7; exec " + " ".join(argv)], env=env, check=True)
+                        "-c", cwd, "sleep 0.7; exec " + shlex.join(argv)], env=env, check=True)
         self.pane_pid = int(self.tm("display-message", "-p", "#{pane_pid}"))
         self.ctl = subprocess.Popen([TMUX, "-S", self.sock, "-C", "attach", "-f", "no-output" if False else "ignore-size"],
                                     env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
@@ -131,6 +132,10 @@ class Session:
         self.ev(k="i", d=s)
         self.tm("send-keys", "-l", s)
         time.sleep(0.3)
+
+    def raw(self, b):
+        self.ev(k="i", d="RAW " + repr(b))
+        self.tm("send-keys", "-H", *[f"{x:02x}" for x in b])
 
     def wait(self, pat, timeout=60, poll=0.15):
         end = time.time() + timeout

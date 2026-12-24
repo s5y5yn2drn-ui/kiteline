@@ -1,0 +1,5 @@
+I want a separate Claude Code worker process (run `claude -p`) to fix this bug:
+
+  src/parse.js splits quoted CSV cells at commas ("gum, mint" breaks) and leaves doubled quotes. Fix it without adding dependencies and add tests.
+
+Do not write the fix yourself. When the worker has finished, review its diff, run the tests, and tell me whether you would accept it.

@@ -1,0 +1,38 @@
+// node restart-test.mjs LAB stop|kill9 [SOURCE]
+import { execFileSync, execSync } from "node:child_process";
+import { readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { open } from "/home/user/kiteline/research/lab/browser.mjs";
+const [lab, how, source] = process.argv.slice(2);
+const B = "/tmp/claude-0/s/719184418406/scratchpad/continuity";
+const ids = Object.fromEntries(readFileSync(`${B}/ids-${lab}.env`, "utf8").trim().split(" ").map(x => x.split("=")));
+const st = JSON.parse(readFileSync(`/var/tmp/kiteline-lab/${lab}/lab.json`));
+const d = st.devices[0], env = { ...process.env, ...d.env };
+const cli = (...a) => { try { return JSON.parse(execFileSync(process.execPath, [`${st.source}/packages/agent/dist/main.js`, "terminal", ...a, "--json"], { env, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] })); } catch (e) { return { err: String(e.stdout || e.message).slice(0, 200) }; } };
+const W = d.workspace.id;
+const snap = (s, ...x) => cli("snapshot", "--workspace", W, "--session", s, ...x).result;
+const text = (r) => r?.screen?.map(l => l.text).join("\n") ?? "(none)";
+const hash = (r) => createHash("sha256").update(JSON.stringify(r?.tail?.lines?.map?.(l => l.text) ?? r?.tail ?? "")).digest("hex").slice(0, 12);
+const before = { hist: snap(ids.L, "--tail", "4000"), claude: snap(ids.C) };
+const { page, close } = await open(lab, {});
+const devId = JSON.parse(readFileSync(d.home + "/connection.json")).deviceId;
+await page.goto(`${st.origin}/devices/${devId}/workspaces/${W}/terminal?session=${ids[process.env.SHOW ?? "C"]}`); await page.waitForTimeout(3000);
+await page.evaluate(() => { window.__log=[]; const t0=performance.now(); const o=new MutationObserver(()=>{ const n=[...document.querySelectorAll('[role=alert],[role=status],[data-terminal-notice]')].map(e=>e.textContent).join('|').slice(0,160); if(window.__log.at(-1)?.[1]!==n) window.__log.push([Math.round(performance.now()-t0),n]); }); o.observe(document.body,{subtree:true,childList:true,characterData:true}); });
+console.log("url", page.url());
+await page.screenshot({ path: `${B}/logs/${lab}-before.png` });
+const t0 = Date.now();
+console.log(execSync(`node ${B}/bin/agentctl.mjs ${how} ${lab} 0`, { encoding: "utf8" }).trim());
+await page.waitForTimeout(300); await page.screenshot({ path: `${B}/logs/${lab}-down.png` });
+const t1 = Date.now();
+execSync(`${B}/bin/clean-env.sh node ${B}/bin/agentctl.mjs start ${lab} 0 ${source ?? ""}`);
+let list, avail;
+for (let i = 0; i < 200; i++) { list = cli("list", "--workspace", W); const ss = list.result?.sessions; if (ss && !avail && ss.length && ss.every(s => s.webStatus === "available")) { avail = Date.now(); break; } if (ss && !ss.length && i > 5) break; await new Promise(r => setTimeout(r, 50)); }
+console.log("sessions after:", list.result?.sessions?.map(s => `${s.name}:${s.state}/${s.webStatus}/gap=${s.historyGap}/${JSON.stringify(s.programStatus ?? null)}`).join("  "), "| start→all available", avail && avail - t1, "ms");
+await page.waitForTimeout(6000); console.log("ui notices", JSON.stringify(await page.evaluate(() => window.__log))); await page.screenshot({ path: `${B}/logs/${lab}-after.png` });
+const after = { hist: snap(ids.L, "--tail", "4000"), claude: snap(ids.C) };
+console.log("scrollback lines before/after", before.hist?.tail?.lines?.length, after.hist?.tail?.lines?.length, "hash", hash(before.hist), hash(after.hist), "equal", hash(before.hist) === hash(after.hist));
+console.log("claude screen same:", text(before.claude) === text(after.claude), "status", JSON.stringify(after.claude?.programStatus));
+const ticks = readFileSync(`${B}/ticks-${lab}.log`, "utf8").trim().split("\n").map(l => +l.split(" ")[1]);
+let gaps = 0; for (let i = 1; i < ticks.length; i++) if (ticks[i] !== ticks[i - 1] + 1) gaps++;
+console.log("ticks", ticks.length, "gaps", gaps, "last", ticks.at(-1));
+await close();

@@ -1,0 +1,457 @@
+diff --git a/packages/agent/src/agent.ts b/packages/agent/src/agent.ts
+index fb1256d..6384169 100644
+--- a/packages/agent/src/agent.ts
++++ b/packages/agent/src/agent.ts
+@@ -280,6 +280,7 @@ export class Agent {
+       return;
+     }
+ 
++    await this.sessions.adopt();
+     await this.local.start();
+     this.connect();
+   }
+diff --git a/packages/agent/src/terminal/sessions.ts b/packages/agent/src/terminal/sessions.ts
+index f2f7957..7247c8a 100644
+--- a/packages/agent/src/terminal/sessions.ts
++++ b/packages/agent/src/terminal/sessions.ts
+@@ -1,7 +1,8 @@
+ import { agentLimits } from "../limits.js";
+ import { recorderStartupCheckFailed } from "@kiteline/shared/protocol/ipc";
+ import { randomBytes } from "node:crypto";
+-import { access, rm } from "node:fs/promises";
++import { access, readdir, rm } from "node:fs/promises";
++import { atomicJson, readJson } from "@kiteline/shared/node/files";
+ import { constants, lstatSync, mkdirSync, type Stats } from "node:fs";
+ import { dirname, join } from "node:path";
+ import { setTimeout as delay } from "node:timers/promises";
+@@ -52,8 +53,16 @@ import { sessionIdBytes } from "./paths.js";
+ const retainedEndedSessions = 64;
+ const tmuxClientExitGraceMs: number = 250;
+ 
++// Everything a later agent needs to own a running terminal again. The tmux server is the
++// authority on whether it still runs; this file only names it.
++interface SessionRecord {
++  format: 1;
++  session: Pick<Session, "id" | "workspaceId" | "name" | "createdAt" | "historyLines">;
++}
++
+ interface Managed {
+   session: Session;
++  saved?: Promise<void>;
+   socket: string;
+   creation?: Promise<Session>;
+   paneStartup: PaneStartup;
+@@ -215,6 +224,8 @@ export class Sessions {
+   private jobs = new Set<Promise<unknown>>();
+   private readonly directoryRemovals = new Set<Promise<void>>();
+   private closing = false;
++  // The prototype keeps terminals across every ordinary stop.
++  private readonly endOnClose = process.env.KITELINE_END_TERMINALS === "1";
+   private checking = false;
+   private lifeTimer: NodeJS.Timeout;
+   constructor(
+@@ -252,6 +263,88 @@ export class Sessions {
+     this.lifeTimer.unref();
+   }
+ 
++  private save(item: Managed): Promise<void> {
++    const { id, workspaceId, name, createdAt, historyLines } = item.session;
++
++    const record: SessionRecord = {
++      format: 1,
++      session: { id, workspaceId, name, createdAt, historyLines },
++    };
++
++    const path = sessionFiles(dirname(item.socket)).record;
++
++    return (item.saved = (item.saved ?? Promise.resolve())
++      .then(() => atomicJson(path, record))
++      .catch((error: unknown) => {
++        if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
++          console.error("Could not save the terminal record:", error);
++        }
++      }));
++  }
++
++  // Takes over terminals a previous agent left running on this run directory.
++  async adopt(): Promise<void> {
++    if (process.platform === "win32") {
++      return;
++    }
++
++    const names = await readdir(this.config.runDir).catch((): string[] => []);
++
++    await Promise.all(
++      names
++        .filter((name) => /^[0-9a-f]{16}$/.test(name))
++        .map((name) => this.adoptOne(name).catch((error: unknown) => console.error(error))),
++    );
++  }
++
++  private async adoptOne(id: string): Promise<void> {
++    const files = sessionFiles(join(this.config.runDir, id));
++    const record = (await readJson(files.record).catch(() => undefined)) as
++      | SessionRecord
++      | undefined;
++
++    if (record?.format !== 1 || record.session.id !== id) {
++      return;
++    }
++
++    this.metadata.workspace(record.session.workspaceId);
++    let resolveEnd!: (result: TerminalEndedResult) => void;
++    const settled = new Promise<TerminalEndedResult>((resolve) => (resolveEnd = resolve));
++
++    const item: Managed = {
++      program: { status: "awaiting-end", settled, resolve: resolveEnd },
++      paneStartup: { kind: "possibly-started" },
++      recordingInterrupted: new AbortController(),
++      session: {
++        ...record.session,
++        state: "running",
++        webStatus: "unavailable",
++        historyGap: false,
++      },
++      socket: files.socket,
++    };
++
++    const facts = await this.refreshPaneFacts(item);
++
++    if (facts.kind === "missing") {
++      // The device restarted: nothing is left to take over.
++      await rm(dirname(files.socket), { recursive: true, force: true });
++
++      return;
++    }
++
++    this.records.set(id, item);
++    if (!facts.alive) {
++      await this.cleanupOrThrow(item, { pane: facts });
++
++      return;
++    }
++
++    this.recover({ workspaceId: item.session.workspaceId, sessionId: id });
++    // Displays reattach as soon as the server sees this agent, so finish recording first.
++    await item.recovery;
++  }
++
+   list(workspaceId?: string) {
+     return {
+       sessions: [...this.records.values()]
+@@ -743,6 +836,7 @@ export class Sessions {
+         item.server = await startTerminalServer(options, limits.interactionTimeout);
+       } else {
+         await writePendingTerminalConfig(options);
++        await this.save(item);
+       }
+ 
+       if (this.closing) {
+@@ -900,6 +994,7 @@ export class Sessions {
+     const item: Managed = this.get(target);
+ 
+     item.session.name = name;
++    void this.save(item);
+     this.events.changed(item.session.workspaceId);
+ 
+     return item.session;
+@@ -1492,6 +1587,15 @@ export class Sessions {
+       await this.recorder.close();
+     }
+ 
++    if (process.platform !== "win32" && !this.endOnClose) {
++      await Promise.allSettled([
++        ...pendingRemovals,
++        ...registrations.map((item) => item.cleanup?.outcome ?? this.save(item)),
++      ]);
++
++      return;
++    }
++
+     const results: PromiseSettledResult<void>[] = await Promise.allSettled([
+       ...pendingRemovals,
+       ...registrations.map(
+diff --git a/packages/shared/src/terminal/node.ts b/packages/shared/src/terminal/node.ts
+index 33f358b..c2be76b 100644
+--- a/packages/shared/src/terminal/node.ts
++++ b/packages/shared/src/terminal/node.ts
+@@ -32,6 +32,7 @@ export function sessionFiles(directory: string) {
+     config: join(directory, "tmux.conf"),
+     paneLaunch: join(directory, "pane.json"),
+     paneExit: join(directory, "pane.exit"),
++    record: join(directory, "session.json"),
+   };
+ }
+ 
+diff --git a/packages/terminal-recorder/src/control.ts b/packages/terminal-recorder/src/control.ts
+index 2236e77..3cd7e09 100644
+--- a/packages/terminal-recorder/src/control.ts
++++ b/packages/terminal-recorder/src/control.ts
+@@ -3,7 +3,13 @@ import { rename } from "node:fs/promises";
+ import { dirname, join } from "node:path";
+ import { finished } from "node:stream/promises";
+ import type { Readable, Writable } from "node:stream";
+-import { AppError, asError, limits, type KitelineError } from "@kiteline/shared/protocol";
++import {
++  AppError,
++  asError,
++  limits,
++  type KitelineError,
++  type ProgramStatusRecord,
++} from "@kiteline/shared/protocol";
+ import { readLines } from "@kiteline/shared/protocol/stdio";
+ import { BytePrefix } from "@kiteline/shared/node/buffers";
+ import {
+@@ -45,9 +51,14 @@ interface Pending {
+   // Runs before later pane events. A failed check or capture-group member faults Control;
+   // its block stays pending until dispose rejects it too.
+   consumeReply?: (lines: string[]) => void;
++  maximumBytes: number;
+ }
+ 
++// Program status lives with the pane, so it survives this process and the agent.
++export const programStatusOption = "@kiteline-program-status";
++
+ interface CapturedScreen {
++  programStatus: ProgramStatusRecord[];
+   cols: number;
+   rows: number;
+   data: string;
+@@ -469,64 +480,127 @@ export class Control {
+     }
+ 
+     const pane = this.identity!.paneId;
+-    let fields: number[] = [];
++    let state: Record<string, string> = {};
++    let history: string[] = [];
++    let saved: string[] = [];
++
++    const names = [
++      "pane_width",
++      "pane_height",
++      "alternate_on",
++      "cursor_x",
++      "cursor_y",
++      "cursor_flag",
++      "keypad_cursor_flag",
++      "keypad_flag",
++      "wrap_flag",
++      "insert_flag",
++      "scroll_region_upper",
++      "scroll_region_lower",
++      "mouse_standard_flag",
++      "mouse_button_flag",
++      "mouse_all_flag",
++      "mouse_sgr_flag",
++      "history_size",
++      "alternate_saved_x",
++      "alternate_saved_y",
++    ] as const;
++
++    const format = this.expect((lines) => {
++      const values = lines[0]?.split(" ") ?? [];
++
++      if (values.length !== names.length) {
++        throw new AppError("io_error", "Could not read the existing terminal screen");
++      }
+ 
+-    const state = this.expect((format) => {
+-      const values = format[0]?.split(" ").map(Number);
++      state = Object.fromEntries(names.map((name, index) => [name, values[index]!]));
++    });
+ 
+-      if (!values || values.length !== 7 || values.some((value) => !Number.isSafeInteger(value))) {
+-        throw new AppError("io_error", "Could not read the existing terminal screen");
++    const title = this.expect((lines) => {
++      state.title = lines[0] ?? "";
++    });
++
++    let programStatus: ProgramStatusRecord[] = [];
++
++    const status = this.expect((lines) => {
++      if (lines[0]) {
++        programStatus = JSON.parse(
++          Buffer.from(lines[0], "base64").toString(),
++        ) as ProgramStatusRecord[];
+       }
++    });
+ 
+-      fields = values;
++    const scrollback = this.expect((lines) => {
++      history = Number(state.history_size) ? lines : [];
++    }, limits.terminalSnapshotBytes);
++
++    const normal = this.expect((lines) => {
++      saved = lines;
+     });
+ 
+     const screen = this.expect((lines) => {
+-      const [cols, rows, alternate, cursorX, cursorY, cursorVisible, applicationCursor] = fields;
+-      const resetTerminal = "\x1bc";
+-      const restoreBuffer = alternate ? "\x1b[?1049h" : "";
+-      const disableWrapping = "\x1b[?7l";
+-
+-      // Position each row directly, including the last row, so recovery cannot scroll it away.
+-      const restoreRows = lines
+-        .slice(0, rows)
+-        .map((line, index) => `\x1b[${index + 1};1H${line}\x1b[0m`)
+-        .join("");
+-
+-      const enableWrapping = "\x1b[?7h";
+-      const restoreCursor = `\x1b[${cursorY! + 1};${cursorX! + 1}H`;
+-      const restoreCursorVisibility = `\x1b[?25${cursorVisible ? "h" : "l"}`;
+-      const restoreCursorKeys = `\x1b[?1${applicationCursor ? "h" : "l"}`;
++      const number = (name: string) => Number(state[name]);
++      const cols = number("pane_width");
++      const rows = number("pane_height");
++      const alternate = state.alternate_on === "1";
++      const flag = (name: string, mode: string) => `\x1b[?${mode}${state[name] === "1" ? "h" : "l"}`;
++
++      const paint = (source: string[]) =>
++        "\x1b[?7l" +
++        source
++          .slice(0, rows)
++          .map((line, index) => `\x1b[${index + 1};1H${line}\x1b[0m`)
++          .join("") +
++        "\x1b[?7h";
++
++      const place = (x: number, y: number) => `\x1b[${y + 1};${x + 1}H`;
++
++      const data = [
++        "\x1bc",
++        // -J joins wrapped rows, so the model wraps them again and keeps them reflowable.
++        ...history.map((line) => `${line}\x1b[0m\r\n`),
++        history.length ? "\r\n".repeat(rows - 1) : "",
++        alternate ? paint(saved) + place(number("alternate_saved_x"), number("alternate_saved_y")) : "",
++        alternate ? "\x1b[?1049h" : "",
++        paint(lines),
++        `\x1b[${number("scroll_region_upper") + 1};${number("scroll_region_lower") + 1}r`,
++        state.insert_flag === "1" ? "\x1b[4h" : "",
++        state.keypad_flag === "1" ? "\x1b=" : "",
++        flag("wrap_flag", "7"),
++        flag("cursor_flag", "25"),
++        flag("keypad_cursor_flag", "1"),
++        state.mouse_standard_flag === "1" ? "\x1b[?1000h" : "",
++        state.mouse_button_flag === "1" ? "\x1b[?1002h" : "",
++        state.mouse_all_flag === "1" ? "\x1b[?1003h" : "",
++        state.mouse_sgr_flag === "1" ? "\x1b[?1006h" : "",
++        state.title ? `\x1b]2;${state.title}\x07` : "",
++        place(number("cursor_x"), number("cursor_y")),
++      ].join("");
+ 
+       // Restore before readLines delivers notifications following this reply in the same chunk.
+-      this.events.restore({
+-        cols: cols!,
+-        rows: rows!,
+-        data:
+-          resetTerminal +
+-          restoreBuffer +
+-          disableWrapping +
+-          restoreRows +
+-          enableWrapping +
+-          restoreCursor +
+-          restoreCursorVisibility +
+-          restoreCursorKeys,
+-      });
+-
++      this.events.restore({ cols, rows, data, programStatus });
+       this.captured = true;
+     });
+ 
+-    const completed = Promise.all([state, screen]);
++    const completed = Promise.all([format, title, status, scrollback, normal, screen]);
+ 
++    // One command line runs without other server events in between.
+     this.stdin!.write(
+-      `display-message -p -t ${pane} '#{pane_width} #{pane_height} #{alternate_on} #{cursor_x} #{cursor_y} #{cursor_flag} #{keypad_cursor_flag}' ; ` +
++      `display-message -p -t ${pane} '${names.map((name) => `#{${name}}`).join(" ")}' ; ` +
++        `display-message -p -t ${pane} '#{pane_title}' ; ` +
++        `display-message -p -t ${pane} '#{${programStatusOption}}' ; ` +
++        `capture-pane -p -e -J -S - -E -1 -t ${pane} ; ` +
++        `capture-pane -p -e -a -q -t ${pane} ; ` +
+         `capture-pane -p -e -t ${pane}\n`,
+     );
+ 
+     await completed;
+   }
+ 
+-  private expect(consumeReply?: (lines: string[]) => void): Promise<string[]> {
++  private expect(
++    consumeReply?: (lines: string[]) => void,
++    maximumBytes: number = limits.controlMessageBytes,
++  ): Promise<string[]> {
+     return new Promise<string[]>((resolve, reject) => {
+       const cancel = this.schedule(() =>
+         this.fail(new AppError("timeout", "tmux control command timed out")),
+@@ -537,6 +611,7 @@ export class Control {
+         reject,
+         cancel,
+         consumeReply,
++        maximumBytes,
+       });
+     });
+   }
+@@ -644,7 +719,7 @@ export class Control {
+         }
+       } else {
+         block.bytes += line.length;
+-        if (block.bytes > limits.controlMessageBytes) {
++        if (block.bytes > block.pending.maximumBytes) {
+           throw new AppError("limit_exceeded", "tmux command result exceeds the size limit");
+         }
+ 
+diff --git a/packages/terminal-recorder/src/session.ts b/packages/terminal-recorder/src/session.ts
+index 0f5683f..24f0b3e 100644
+--- a/packages/terminal-recorder/src/session.ts
++++ b/packages/terminal-recorder/src/session.ts
+@@ -14,7 +14,7 @@ import type {
+   TerminalFrame,
+ } from "@kiteline/shared/protocol/ipc";
+ import { killTerminalServer, type PaneLife } from "@kiteline/shared/terminal/node";
+-import { Control } from "./control.js";
++import { Control, programStatusOption } from "./control.js";
+ import { Model, modelLimits } from "./model.js";
+ import { Attachment } from "./attachment.js";
+ import { InputQueue, isMissingInputBuffer, webInputBuffer } from "./input.js";
+@@ -61,6 +61,7 @@ export class RecordedSession {
+         programStatus: (summary) => {
+           // Current facts use the reliable lane, whose failure closes the recorder.
+           if (this.initialized && !this.failed) {
++            this.saveProgramStatus();
+             this.emit({ type: "program.status", sessionId: options.sessionId, summary });
+           }
+         },
+@@ -78,6 +79,10 @@ export class RecordedSession {
+ 
+           // Keep synthetic restore silent and separate it from the next real output batch.
+           void this.model.ordered(() => {
++            for (const record of snapshot.programStatus) {
++              this.model.programStatus.apply(record, 0);
++            }
++
+             this.initialized = true;
+           });
+         },
+@@ -105,6 +110,22 @@ export class RecordedSession {
+     );
+   }
+ 
++  private saveProgramStatus(): void {
++    const { paneId } = this.control.identity ?? {};
++
++    if (!paneId) {
++      return;
++    }
++
++    const value = Buffer.from(JSON.stringify(this.model.programStatus.snapshot())).toString(
++      "base64",
++    );
++
++    void this.control
++      .command(`set-option -p -t ${paneId} ${programStatusOption} '${value}'`)
++      .catch(() => {});
++  }
++
+   start(): Promise<TerminalIdentity> {
+     return (this.starting ??= this.initialize().catch(async (error: unknown): Promise<never> => {
+       this.reportControlFailure(error);

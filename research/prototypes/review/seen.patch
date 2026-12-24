@@ -1,0 +1,970 @@
+diff --git a/packages/agent/src/agent.ts b/packages/agent/src/agent.ts
+index fb1256d..f5150a8 100644
+--- a/packages/agent/src/agent.ts
++++ b/packages/agent/src/agent.ts
+@@ -41,6 +41,7 @@ import { CursorBudget } from "./cursor-budget.js";
+ import { Repositories } from "./git/repos.js";
+ import { WorkspaceWatches } from "./watches.js";
+ import { GitWriteQueue } from "./git/queue.js";
++import { SeenBaselines } from "./git/seen.js";
+ import { gitRpc, isGitMethod } from "./git/rpc.js";
+ import { HttpChannels } from "./http/channels.js";
+ import { listeningPorts } from "./http/ports.js";
+@@ -121,6 +122,7 @@ export class Agent {
+   private readonly repos: Repositories;
+   readonly watches: WorkspaceWatches;
+   readonly gitWrites: GitWriteQueue;
++  private readonly seen: SeenBaselines;
+   readonly sessions: Sessions;
+   private readonly files: Files;
+   private readonly textFiles: TextFiles;
+@@ -165,6 +167,7 @@ export class Agent {
+     });
+ 
+     this.gitWrites = new GitWriteQueue(this.repos);
++    this.seen = new SeenBaselines(config.dataDir);
+     this.temporaryFiles = new TemporaryFiles(config.dataDir);
+     this.files = new Files(this.metadata, this.directories, this.notifyWritten);
+ 
+@@ -581,6 +584,7 @@ export class Agent {
+           writes: this.gitWrites,
+           dataDir: this.config.dataDir,
+           notifyWritten: this.notifyWritten,
++          seen: this.seen,
+         },
+         progress,
+       );
+diff --git a/packages/agent/src/git/diff.ts b/packages/agent/src/git/diff.ts
+index c6bdaa4..fa94c33 100644
+--- a/packages/agent/src/git/diff.ts
++++ b/packages/agent/src/git/diff.ts
+@@ -169,6 +169,7 @@ export async function selectedPatch(
+   args: string[],
+   paths: string[],
+   signal: AbortSignal,
++  env?: NodeJS.ProcessEnv,
+ ) {
+   // An ancestor rename must use separate D/A blocks: its exclusion also hides the other end.
+   const overlapping = paths.some((path) => paths.some((other) => path.startsWith(`${other}/`)));
+@@ -183,7 +184,7 @@ export async function selectedPatch(
+       repo.rootPath,
+       [...patchConfig, ...args, "--patch", "--", ...leafPathspecs(group)],
+       signal,
+-      { truncate: true, maxBytes: remaining },
++      { truncate: true, maxBytes: remaining, env },
+     );
+ 
+     patch += result.text;
+diff --git a/packages/agent/src/git/process.ts b/packages/agent/src/git/process.ts
+index 7e91ad3..e47ac56 100644
+--- a/packages/agent/src/git/process.ts
++++ b/packages/agent/src/git/process.ts
+@@ -202,6 +202,9 @@ async function runGit(
+     }
+   }
+ 
++  // Values this process sets on purpose, such as a private index, are not inherited ones.
++  Object.assign(env, options.env);
++
+   const command = [
+     "--no-pager",
+     // Reads must not refresh the index, or our own reads would raise workspace change events.
+diff --git a/packages/agent/src/git/rpc.ts b/packages/agent/src/git/rpc.ts
+index 3291e44..3f11465 100644
+--- a/packages/agent/src/git/rpc.ts
++++ b/packages/agent/src/git/rpc.ts
+@@ -17,6 +17,7 @@ import type { GitWriteQueue } from "./queue.js";
+ import { status } from "./status.js";
+ import { workingDiff } from "./diff.js";
+ import { compare, compareDiff } from "./compare.js";
++import { seenBaseRef, type SeenBaselines } from "./seen.js";
+ import {
+   branches,
+   commitDiff,
+@@ -185,6 +186,7 @@ export async function gitRpc(
+     writes: GitWriteQueue;
+     dataDir: string;
+     notifyWritten: (workspaceId: string) => void;
++    seen: SeenBaselines;
+   },
+   progress?: (value: FileProgress) => void,
+ ): Promise<RpcResult<GitMethod>> {
+@@ -204,9 +206,35 @@ export async function gitRpc(
+   }
+ 
+   switch (method) {
+-    case "git.compare":
+-      return (await compare({
+-        repo: await resolveRepository(),
++    case "git.markSeen":
++      return (await context.seen.mark(
++        await resolveRepository(),
++        string(params.tree),
++        params.paths === undefined ? undefined : gitPaths(params.paths),
++        signal,
++      )) satisfies RpcResult<typeof method>;
++    case "git.compare": {
++      const repo = await resolveRepository();
++      const seenBase = { ref: seenBaseRef, name: "seen" };
++
++      if (params.baseRef === undefined || params.baseRef === seenBaseRef) {
++        const menu = await compare({ repo, offset: 0, signal });
++        const { files, token, current } = await context.seen.files(repo, signal);
++
++        return {
++          bases: [seenBase, ...menu.bases],
++          basesTruncated: menu.basesTruncated,
++          defaultBaseRef: seenBaseRef,
++          baseRef: seenBaseRef,
++          mergeBaseOid: current,
++          seenTree: current,
++          files,
++          listToken: token,
++        } satisfies RpcResult<typeof method>;
++      }
++
++      const result = await compare({
++        repo,
+         offset:
+           params.offset === undefined
+             ? 0
+@@ -214,7 +242,11 @@ export async function gitRpc(
+         signal,
+         baseRef: optionalString(params.baseRef),
+         expectedListToken: optionalString(params.expectedListToken),
+-      })) satisfies RpcResult<typeof method>;
++      });
++
++      return { ...result, bases: [seenBase, ...result.bases] } satisfies RpcResult<typeof method>;
++    }
++
+     case "git.remotes":
+       return (await remotes(await resolveRepository(), signal)) satisfies RpcResult<typeof method>;
+     case "git.review": {
+@@ -246,6 +278,14 @@ export async function gitRpc(
+     case "git.diff": {
+       const repo = await resolveRepository();
+ 
++      if (params.side === "compare" && params.baseRef === seenBaseRef) {
++        return (await context.seen.diff(
++          repo,
++          string(params.path),
++          signal,
++        )) satisfies RpcResult<typeof method>;
++      }
++
+       if (params.side === "compare") {
+         return (await compareDiff(
+           repo,
+diff --git a/packages/agent/src/git/seen.ts b/packages/agent/src/git/seen.ts
+new file mode 100644
+index 0000000..7f8297b
+--- /dev/null
++++ b/packages/agent/src/git/seen.ts
+@@ -0,0 +1,408 @@
++import { createHash } from "node:crypto";
++import { copyFile, lstat, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
++import { join } from "node:path";
++import {
++  AppError,
++  type GitComparisonFile,
++  type GitDiff,
++  type HeadIdentity,
++  type Repo,
++} from "@kiteline/shared/protocol";
++import { relativePath } from "../files/paths.js";
++import { boundedDiff, numstatReader, rawReader, selectedPatch, type RawChange } from "./diff.js";
++import { commandLine, literalPathspec, NulRecords, utf8 } from "./format.js";
++import { diffOptions, emptyTree, headIdentity } from "./observe.js";
++import { gitRead } from "./process.js";
++
++/** Pseudo base in the comparison menu: the content the human last marked as seen. */
++export const seenBaseRef = "refs/kiteline/seen";
++
++interface SeenBaseline {
++  tree: string;
++  /** Merge base with the default branch when the tree was recorded; upstream movement is measured from it. */
++  base?: string;
++  head: string | null;
++}
++
++interface SeenFile {
++  last?: string;
++  branches: Record<string, SeenBaseline>;
++}
++
++interface Observation {
++  baseline: SeenBaseline;
++  current: string;
++  env: NodeJS.ProcessEnv;
++}
++
++// Reading never needs these files, and hashing them on every change would dominate the cost.
++const maximumUntrackedFileBytes = 2 * 1024 * 1024;
++const reflogEntries = 1000;
++const ownCommitAction = /^(commit|cherry-pick|revert|am|rebase( \([^)]*\))?: (?!checkout|returning))/;
++
++export class SeenBaselines {
++  private readonly tails = new Map<string, Promise<unknown>>();
++
++  constructor(private readonly dataDir: string) {}
++
++  /** One snapshot at a time per worktree: a leftover private index.lock can then only be from a dead Git. */
++  private exclusive<T>(repo: Repo, operation: (store: string) => Promise<T>): Promise<T> {
++    const previous = this.tails.get(repo.id) ?? Promise.resolve();
++    const store = join(this.dataDir, "seen", repo.id);
++    const next = previous.catch(() => {}).then(() => operation(store));
++
++    this.tails.set(repo.id, next);
++
++    return next;
++  }
++
++  private environment(repo: Repo, store: string, index = "index"): NodeJS.ProcessEnv {
++    return {
++      GIT_INDEX_FILE: join(store, index),
++      GIT_OBJECT_DIRECTORY: join(store, "objects"),
++      GIT_ALTERNATE_OBJECT_DIRECTORIES: JSON.stringify(join(repo.commonDir, "objects")),
++      GIT_AUTHOR_NAME: "kiteline",
++      GIT_AUTHOR_EMAIL: "kiteline@localhost",
++      GIT_COMMITTER_NAME: "kiteline",
++      GIT_COMMITTER_EMAIL: "kiteline@localhost",
++    };
++  }
++
++  private async capture(repo: Repo, store: string, signal: AbortSignal): Promise<string> {
++    const env = this.environment(repo, store);
++    const quiet = ["-c", "core.hooksPath=/dev/null", "-c", "core.looseCompression=1", "-c", "core.safecrlf=false"];
++
++    await mkdir(join(store, "objects"), { recursive: true });
++    await rm(join(store, "index.lock"), { force: true });
++    await lstat(join(store, "index")).catch(() =>
++      copyFile(join(repo.gitDir, "index"), join(store, "index")).catch(() => {}),
++    );
++
++    const attempt = async (): Promise<string> => {
++      await gitRead(repo.rootPath, [...quiet, "add", "-u", "--", "."], signal, { env });
++      const untracked: string[] = [];
++
++      const reader = new NulRecords((path) => {
++        // A trailing slash is an embedded repository, which has its own baseline.
++        if (path.at(-1) !== 47) {
++          untracked.push(utf8(path));
++        }
++      });
++
++      await gitRead(repo.rootPath, ["ls-files", "--others", "--exclude-standard", "-z"], signal, {
++        env,
++        onData: reader.data,
++      });
++
++      reader.end();
++      const small: string[] = [];
++
++      for (const path of untracked) {
++        const info = await lstat(join(repo.rootPath, path)).catch(() => undefined);
++
++        if (info && info.size <= maximumUntrackedFileBytes) {
++          small.push(path);
++        }
++      }
++
++      if (small.length) {
++        await gitRead(repo.rootPath, [...quiet, "update-index", "--add", "-z", "--stdin"], signal, {
++          env,
++          input: small.map((path) => `${path}\0`).join(""),
++        });
++      }
++
++      return commandLine((await gitRead(repo.rootPath, ["write-tree"], signal, { env })).bytes);
++    };
++
++    try {
++      return await attempt();
++    } catch (error) {
++      signal.throwIfAborted();
++      // Git maps large files, so a file truncated while being read can kill it and leave the lock.
++      await rm(join(store, "index.lock"), { force: true });
++
++      return attempt().catch(() => {
++        throw error;
++      });
++    }
++  }
++
++  private async read(store: string): Promise<SeenFile> {
++    try {
++      return JSON.parse(await readFile(join(store, "seen.json"), "utf8")) as SeenFile;
++    } catch {
++      return { branches: {} };
++    }
++  }
++
++  private async write(store: string, value: SeenFile): Promise<void> {
++    await writeFile(join(store, "seen.json.tmp"), JSON.stringify(value));
++    await rename(join(store, "seen.json.tmp"), join(store, "seen.json"));
++  }
++
++  private async mergeBase(repo: Repo, head: string | null, signal: AbortSignal) {
++    if (!head) {
++      return;
++    }
++
++    for (const ref of ["refs/remotes/origin/HEAD", "refs/remotes/origin/main", "refs/remotes/origin/master", "refs/heads/main", "refs/heads/master"]) {
++      const result = await gitRead(repo.rootPath, ["merge-base", head, ref], signal, {
++        allowedCodes: [0, 1, 128],
++      });
++
++      if (result.code === 0) {
++        return commandLine(result.bytes);
++      }
++    }
++  }
++
++  private async isAncestor(repo: Repo, older: string, newer: string, signal: AbortSignal) {
++    const result = await gitRead(repo.rootPath, ["merge-base", "--is-ancestor", older, newer], signal, {
++      allowedCodes: [0, 1, 128],
++    });
++
++    return result.code === 0;
++  }
++
++  /** Whether upstream moved only by other people's commits. Own pushed commits must stay unseen. */
++  private async onlyForeign(repo: Repo, from: string, to: string, signal: AbortSignal) {
++    const range = await gitRead(repo.rootPath, ["rev-list", `${from}..${to}`], signal);
++    const log = await gitRead(
++      repo.rootPath,
++      ["reflog", "show", `-n${reflogEntries}`, "--format=%H %gs", "HEAD"],
++      signal,
++      { allowedCodes: [0, 128] },
++    );
++
++    const own = new Set(
++      log.text
++        .split("\n")
++        .filter((line) => ownCommitAction.test(line.slice(line.indexOf(" ") + 1)))
++        .map((line) => line.slice(0, line.indexOf(" "))),
++    );
++
++    return !range.text.split("\n").some((oid) => own.has(oid));
++  }
++
++  private async baseline(
++    repo: Repo,
++    store: string,
++    head: HeadIdentity,
++    signal: AbortSignal,
++  ): Promise<SeenBaseline> {
++    const env = this.environment(repo, store);
++    const saved = await this.read(store);
++    const branch = head.symbolicRef ?? "HEAD";
++    const base = await this.mergeBase(repo, head.oid, signal);
++    let known = saved.branches[branch];
++
++    if (!known && saved.last) {
++      // A branch the agent just created continues the previous branch's reading position.
++      const previous = saved.branches[saved.last];
++
++      if (previous?.head && head.oid && (await this.isAncestor(repo, previous.head, head.oid, signal))) {
++        known = previous;
++      }
++    }
++
++    if (!known) {
++      const start = base ?? head.oid;
++
++      const tree = start
++        ? commandLine((await gitRead(repo.rootPath, ["rev-parse", `${start}^{tree}`], signal)).bytes)
++        : await emptyTree(repo.rootPath, signal);
++
++      return { tree, base, head: head.oid };
++    }
++
++    if (
++      known.base &&
++      base &&
++      known.base !== base &&
++      (await this.isAncestor(repo, known.base, base, signal)) &&
++      (await this.onlyForeign(repo, known.base, base, signal))
++    ) {
++      const commit = commandLine(
++        (await gitRead(repo.rootPath, ["commit-tree", known.tree, "-p", known.base, "-m", "seen"], signal, { env })).bytes,
++      );
++
++      // Exit code 1 reports conflicts; the tree then holds markers, so those files are shown again.
++      const merged = await gitRead(
++        repo.rootPath,
++        ["merge-tree", "--write-tree", "--no-messages", `--merge-base=${known.base}`, commit, base],
++        signal,
++        { env, allowedCodes: [0, 1, 128, 129] },
++      );
++
++      if (merged.code === 0 || merged.code === 1) {
++        return { tree: merged.text.split("\n")[0]!.trim(), base, head: head.oid };
++      }
++    }
++
++    return { tree: known.tree, base: known.base ?? base, head: head.oid };
++  }
++
++  private async observe(repo: Repo, store: string, signal: AbortSignal): Promise<Observation> {
++    const current = await this.capture(repo, store, signal);
++    const head = await headIdentity(repo.rootPath, signal);
++    const baseline = await this.baseline(repo, store, head, signal);
++    const saved = await this.read(store);
++    const branch = head.symbolicRef ?? "HEAD";
++
++    if (JSON.stringify(saved.branches[branch]) !== JSON.stringify(baseline) || saved.last !== branch) {
++      await this.write(store, { last: branch, branches: { ...saved.branches, [branch]: baseline } });
++    }
++
++    return { baseline, current, env: this.environment(repo, store) };
++  }
++
++  files(repo: Repo, signal: AbortSignal) {
++    return this.exclusive(repo, async (store) => {
++      const { baseline, current, env } = await this.observe(repo, store, signal);
++      const files: GitComparisonFile[] = [];
++      const lines = new Map<string, { additions: number; deletions: number }>();
++      const args = ["diff-tree", "-r", ...diffOptions.filter((option) => option !== "--relative="), "--find-renames"];
++
++      const counts = numstatReader((item, _binary, value) => {
++        if (item.path !== undefined && value) {
++          lines.set(item.path, value);
++        }
++      });
++
++      await gitRead(repo.rootPath, [...args, "--numstat", "-z", baseline.tree, current], signal, {
++        env,
++        onData: counts.data,
++      });
++
++      counts.end();
++
++      const raw = rawReader((change) => {
++        files.push({
++          ...(change.path === undefined
++            ? { pathError: change.pathError }
++            : { path: change.path, oldPath: change.oldPath }),
++          status: change.status,
++          ...(change.path === undefined ? {} : lines.get(change.path)),
++        });
++      });
++
++      await gitRead(repo.rootPath, [...args, "--raw", "--no-abbrev", "-z", baseline.tree, current], signal, {
++        env,
++        onData: raw.data,
++      });
++
++      raw.end();
++
++      return {
++        files,
++        token: createHash("sha256").update(`${repo.id} ${baseline.tree} ${current}`).digest("hex"),
++        current,
++      };
++    });
++  }
++
++  diff(repo: Repo, path: string, signal: AbortSignal): Promise<GitDiff> {
++    path = relativePath(path);
++
++    return this.exclusive(repo, async (store) => {
++      const { baseline, current, env } = await this.observe(repo, store, signal);
++      const args = ["diff", ...diffOptions, "--find-renames", baseline.tree, current];
++      let change: RawChange | undefined;
++
++      const raw = rawReader((item) => {
++        if (item.path === path) {
++          change = item;
++        }
++      });
++
++      await gitRead(repo.rootPath, [...args, "--raw", "--no-abbrev", "-z", "--"], signal, {
++        env,
++        onData: raw.data,
++      });
++
++      raw.end();
++
++      if (!change) {
++        throw new AppError("conflict", "Selected change no longer applies; refresh", {
++          reason: "change_unavailable",
++        });
++      }
++
++      let binary = false;
++      const paths = change.oldPath === undefined ? [path] : [change.oldPath, path];
++
++      const statistics = numstatReader((item, isBinary) => {
++        if (item.path === path) {
++          binary = isBinary;
++        }
++      });
++
++      await gitRead(repo.rootPath, [...args, "--numstat", "-z", "--", ...paths.map(literalPathspec)], signal, {
++        env,
++        onData: statistics.data,
++      });
++
++      statistics.end();
++      const patch = await selectedPatch(repo, args, paths, signal, env);
++
++      return {
++        ...boundedDiff(
++          patch.text,
++          {
++            path,
++            oldPath: change.oldPath,
++            status: change.status,
++            binary,
++            ...(change.oldMode === "000000" ? {} : { oldMode: change.oldMode }),
++            ...(change.newMode === "000000" ? {} : { newMode: change.newMode }),
++          },
++          patch.truncated,
++        ),
++        seenTree: current,
++      };
++    });
++  }
++
++  /** Records exactly the content that was displayed, not whatever is on disk by now. */
++  mark(repo: Repo, tree: string, paths: string[] | undefined, signal: AbortSignal) {
++    if (!/^[0-9a-f]{40}([0-9a-f]{24})?$/.test(tree)) {
++      throw new AppError("invalid_argument", "Invalid snapshot");
++    }
++
++    return this.exclusive(repo, async (store) => {
++      const head = await headIdentity(repo.rootPath, signal);
++      const branch = head.symbolicRef ?? "HEAD";
++      const saved = await this.read(store);
++      const baseline = await this.baseline(repo, store, head, signal);
++      let next = tree;
++
++      if (paths) {
++        const env = this.environment(repo, store, "mark");
++
++        await rm(join(store, "mark"), { force: true });
++        await rm(join(store, "mark.lock"), { force: true });
++        await gitRead(repo.rootPath, ["read-tree", baseline.tree], signal, { env });
++        let input = "";
++
++        for (const path of paths.map(relativePath)) {
++          const entry = await gitRead(repo.rootPath, ["ls-tree", "-z", tree, "--", literalPathspec(path)], signal, { env });
++          const match = /^(\d+) \w+ ([0-9a-f]+)\t/.exec(entry.text);
++
++          input += match ? `${match[1]} ${match[2]}\t${path}\0` : `0 ${"0".repeat(tree.length)}\t${path}\0`;
++        }
++
++        await gitRead(repo.rootPath, ["update-index", "-z", "--index-info"], signal, { env, input });
++        next = commandLine((await gitRead(repo.rootPath, ["write-tree"], signal, { env })).bytes);
++        await rm(join(store, "mark"), { force: true });
++      }
++
++      await this.write(store, {
++        last: branch,
++        branches: { ...saved.branches, [branch]: { ...baseline, tree: next } },
++      });
++
++      return { seen: next };
++    });
++  }
++}
+diff --git a/packages/shared/src/protocol/index.ts b/packages/shared/src/protocol/index.ts
+index f0f5bd5..d861b03 100644
+--- a/packages/shared/src/protocol/index.ts
++++ b/packages/shared/src/protocol/index.ts
+@@ -244,6 +244,8 @@ export interface GitDiff {
+   patch: string;
+   summary: DiffSummary;
+   truncated: boolean;
++  /** Snapshot shown by a comparison with the seen baseline; marking records this content. */
++  seenTree?: string;
+ }
+ export type DiscardScope = "worktree" | "all";
+ export interface GitReview {
+@@ -278,13 +280,18 @@ export interface GitComparisonBase {
+   ref: string;
+   name: string;
+ }
+-export type GitComparisonFile = GitPath & { status: string };
++export type GitComparisonFile = GitPath & {
++  status: string;
++  additions?: number;
++  deletions?: number;
++};
+ export interface GitComparison {
+   bases: GitComparisonBase[];
+   basesTruncated: boolean;
+   defaultBaseRef?: string;
+   baseRef?: string;
+   mergeBaseOid?: string;
++  seenTree?: string;
+   files: GitComparisonFile[];
+   listToken?: string;
+   nextOffset?: number;
+diff --git a/packages/shared/src/protocol/rpc.ts b/packages/shared/src/protocol/rpc.ts
+index 8d8b4d4..420bc6d 100644
+--- a/packages/shared/src/protocol/rpc.ts
++++ b/packages/shared/src/protocol/rpc.ts
+@@ -193,6 +193,7 @@ interface RpcMethods extends GitWriteMethods {
+     RepoParams & { baseRef?: string; offset?: number; expectedListToken?: string },
+     GitComparison
+   >;
++  "git.markSeen": Contract<RepoParams & { tree: string; paths?: string[] }, { seen: string }>;
+   "git.commitMessage": Contract<RepoParams & { commitOid: string }, { message: string }>;
+   "git.commitFiles": Contract<
+     RepoParams & { commitOid: string; parentOid?: string; offset?: number },
+@@ -277,6 +278,7 @@ export const rpcTraits = {
+   "git.diff": read,
+   "git.history": read,
+   "git.compare": read,
++  "git.markSeen": write,
+   "git.commitMessage": read,
+   "git.commitFiles": read,
+   "git.branches": read,
+diff --git a/packages/web/src/git/compare-view.tsx b/packages/web/src/git/compare-view.tsx
+index d7516b4..ee333e3 100644
+--- a/packages/web/src/git/compare-view.tsx
++++ b/packages/web/src/git/compare-view.tsx
+@@ -13,7 +13,7 @@ import { Button } from "../components/ui/button";
+ import { Menu, MenuContent, MenuItem, MenuTrigger } from "../components/ui/menu";
+ import { ErrorDetails, ErrorNotice } from "../components/error-notice";
+ import { useDeviceDisplayStates } from "../devices/use-device-connection-status";
+-import { errorMessage } from "../lib/api";
++import { errorMessage, rpc } from "../lib/api";
+ import type { DiffTarget } from "./diff-view";
+ import {
+   GitComparisonState,
+@@ -24,6 +24,9 @@ import { useRepoRead, type RepoReadPrerequisite } from "./use-repos";
+ import { useGitStatusLabel } from "./status-label";
+ import { GitFilePath } from "./view-header";
+ 
++/** Matches the agent: the content this person last marked as seen. */
++export const seenBaseRef = "refs/kiteline/seen";
++
+ export interface CompareViewHandle {
+   refresh(): void;
+ }
+@@ -86,11 +89,16 @@ export function CompareView({
+ 
+   const unavailable = deviceState.status !== "online";
+ 
+-  const baseLabel: string = selectedBase
+-    ? t(($) => $.git.compareBase, { base: selectedBase.name })
+-    : t(($) => $.git.chooseBase);
++  const seen = value?.baseRef === seenBaseRef && value.seenTree !== undefined;
++  let baseLabel: string = t(($) => $.git.chooseBase);
++
++  if (selectedBase?.ref === seenBaseRef) {
++    baseLabel = t(($) => $.git.seenVersus);
++  } else if (selectedBase) {
++    baseLabel = t(($) => $.git.compareBase, { base: selectedBase.name });
++  }
+ 
+-  let emptyMessage: string = t(($) => $.git.noFileChanges);
++  let emptyMessage: string = t(($) => (seen ? $.git.nothingUnseen : $.git.noFileChanges));
+ 
+   if (value && !value.baseRef) {
+     emptyMessage = t(($) => $.git.noDefaultBase);
+@@ -101,7 +109,7 @@ export function CompareView({
+   return (
+     <section className="flex min-h-0 flex-1 flex-col" aria-busy={busy}>
+       {(!unavailable || value) && (
+-        <div className="shrink-0 border-b border-border px-2 py-1">
++        <div className="flex shrink-0 items-center border-b border-border px-2 py-1">
+           <Menu>
+             <MenuTrigger
+               disabled={!bases.length && !basesTruncated}
+@@ -122,7 +130,9 @@ export function CompareView({
+                     <span className="size-4 shrink-0">
+                       {base.ref === selectedBaseRef && <Check />}
+                     </span>
+-                    <ComparisonBaseLabel text={base.name} />
++                    <ComparisonBaseLabel
++                      text={base.ref === seenBaseRef ? t(($) => $.git.seenBase) : base.name}
++                    />
+                     {base.ref === defaultBaseRef && (
+                       <span className="text-muted-foreground">{t(($) => $.git.defaultBase)}</span>
+                     )}
+@@ -131,6 +141,23 @@ export function CompareView({
+               )}
+             </MenuContent>
+           </Menu>
++          {seen && !!value.files.length && (
++            <Button
++              variant="ghost"
++              className="ml-auto shrink-0 text-xs"
++              disabled={busy || !enabled}
++              onClick={() => {
++                void rpc(deviceId, "git.markSeen", {
++                  workspaceId,
++                  repoId,
++                  tree: value.seenTree!,
++                }).then(() => state.refresh());
++              }}
++            >
++              <Check />
++              {t(($) => $.git.markAllSeen)}
++            </Button>
++          )}
+         </div>
+       )}
+       {unavailable && visible && (
+@@ -222,6 +249,11 @@ export function CompareView({
+                 {file.status}
+               </span>
+               <GitFilePath path={path} stacked title={pathTitle} />
++              {(file.additions !== undefined || file.deletions !== undefined) && (
++                <span className="ml-auto shrink-0 font-mono text-muted-foreground">
++                  +{file.additions ?? 0} −{file.deletions ?? 0}
++                </span>
++              )}
+             </button>
+           );
+         })}
+diff --git a/packages/web/src/git/diff-source-label.ts b/packages/web/src/git/diff-source-label.ts
+index f0c79ee..a61d5df 100644
+--- a/packages/web/src/git/diff-source-label.ts
++++ b/packages/web/src/git/diff-source-label.ts
+@@ -14,6 +14,10 @@ export function diffSourceLabel(t: TFunction, target: DiffTarget): string {
+     return commitLabel;
+   }
+ 
++  if (target.side === "compare" && target.baseRef === "refs/kiteline/seen") {
++    return t(($) => $.git.seenVersus);
++  }
++
+   if (target.side === "compare") {
+     return t(($) => $.git.compareBase, { base: target.baseName });
+   }
+diff --git a/packages/web/src/git/diff-view.tsx b/packages/web/src/git/diff-view.tsx
+index 7ed6bc8..cc1c31b 100644
+--- a/packages/web/src/git/diff-view.tsx
++++ b/packages/web/src/git/diff-view.tsx
+@@ -93,6 +93,7 @@ export function DiffView({
+   target,
+   viewType,
+   onReader,
++  onShown,
+   active = true,
+   discovery,
+   resource,
+@@ -119,6 +120,7 @@ export function DiffView({
+   target: DiffTarget;
+   viewType: ViewType;
+   onReader?(reader: { refresh(): Promise<void> } | undefined): void;
++  onShown?(value: GitDiff | undefined): void;
+   active?: boolean;
+   discovery: RepoReadPrerequisite;
+   resource: object;
+@@ -218,6 +220,10 @@ export function DiffView({
+     return () => onReader?.(undefined);
+   }, [handle, onReader]);
+ 
++  useLayoutEffect(() => {
++    onShown?.(value);
++  }, [onShown, value]);
++
+   useWorkspaceChanges(deviceId, workspaceId, active && target.side !== "commit", handle);
+   const unavailable = comparisonUnavailable(error);
+   const historyFeedback = target.side === "commit";
+diff --git a/packages/web/src/i18n/en.ts b/packages/web/src/i18n/en.ts
+index adfc27d..bfde8dc 100644
+--- a/packages/web/src/i18n/en.ts
++++ b/packages/web/src/i18n/en.ts
+@@ -761,6 +761,12 @@ export const en = {
+   git: {
+     containsChanges: "Contains changes",
+     compare: "Compare",
++    seenBase: "What I last saw",
++    seenVersus: "since I last looked",
++    markSeen: "Seen",
++    markSeenNext: "Seen, next",
++    markAllSeen: "Mark all seen",
++    nothingUnseen: "Nothing new since you last looked",
+     compareBase: "vs {{base}}",
+     defaultBase: "Default",
+     chooseBase: "Choose base",
+diff --git a/packages/web/src/i18n/zh-CN.ts b/packages/web/src/i18n/zh-CN.ts
+index 187ccd9..7a03368 100644
+--- a/packages/web/src/i18n/zh-CN.ts
++++ b/packages/web/src/i18n/zh-CN.ts
+@@ -756,6 +756,12 @@ export const zhCN = {
+   git: {
+     containsChanges: "含有更改",
+     compare: "对比",
++    seenBase: "我上次看过的",
++    seenVersus: "自我上次看过",
++    markSeen: "看过",
++    markSeenNext: "看过，下一个",
++    markAllSeen: "全部看过",
++    nothingUnseen: "上次看过之后没有新变化",
+     compareBase: "相对 {{base}}",
+     defaultBase: "默认",
+     chooseBase: "选择基准",
+diff --git a/packages/web/src/workspace/diff-page.tsx b/packages/web/src/workspace/diff-page.tsx
+index 268aceb..f8e5db3 100644
+--- a/packages/web/src/workspace/diff-page.tsx
++++ b/packages/web/src/workspace/diff-page.tsx
+@@ -1,11 +1,14 @@
+ import { useDeviceDisplayStates } from "../devices/use-device-connection-status";
+-import { useCallback, useRef, type ReactNode, type ReactElement } from "react";
++import { useCallback, useRef, useState, type ReactNode, type ReactElement } from "react";
+ import { useTranslation } from "react-i18next";
+-import { Columns2, FilePenLine, RefreshCw, Rows2 } from "lucide-react";
++import { Check, Columns2, FilePenLine, RefreshCw, Rows2 } from "lucide-react";
+ import { DiffView, type DiffTarget } from "../git/diff-view";
+ import { diffSourceLabel } from "../git/diff-source-label";
+ import type { DiffComposeTargets } from "../git/diff-comment";
+-import type { Repo } from "@kiteline/shared/protocol";
++import type { GitDiff, Repo } from "@kiteline/shared/protocol";
++import { Button } from "../components/ui/button";
++import { rpc } from "../lib/api";
++import { seenBaseRef } from "../git/compare-view";
+ import { FileIcon } from "../components/file-icon";
+ import { GitFilePath } from "../git/view-header";
+ import { ErrorNotice } from "../components/error-notice";
+@@ -30,6 +33,7 @@ export function DiffPageView({
+   repositories,
+   store,
+   onDiff,
++  onAdvance,
+   onChanges,
+   onOpenContent,
+   compose,
+@@ -44,6 +48,7 @@ export function DiffPageView({
+   repositories: ReturnType<typeof useRepos>;
+   store: DraftStore;
+   onDiff(repo: Repo, target: DiffTarget): void;
++  onAdvance(repo: Repo, next: DiffTarget | undefined): void;
+   onChanges(): void;
+   onOpenContent(focusContent?: boolean): void;
+   compose: DiffComposeTargets;
+@@ -57,6 +62,39 @@ export function DiffPageView({
+   ]);
+ 
+   const reader = useRef<{ refresh(): Promise<void> }>(undefined);
++  const [shown, setShown] = useState<GitDiff>();
++  const [marking, setMarking] = useState(false);
++  const target = page.target;
++  const seen = target.side === "compare" && target.baseRef === seenBaseRef ? target : undefined;
++
++  async function markSeen(repo: Repo, tree: string): Promise<void> {
++    if (!seen) {
++      return;
++    }
++
++    setMarking(true);
++    try {
++      const paths = [shown?.summary.oldPath, seen.path].filter((path) => path !== undefined);
++
++      await rpc(deviceId, "git.markSeen", { workspaceId, repoId: repo.id, tree, paths });
++      const rest = await rpc(deviceId, "git.compare", {
++        workspaceId,
++        repoId: repo.id,
++        baseRef: seenBaseRef,
++      });
++
++      const files = rest.files.flatMap((file) => (file.path === undefined ? [] : [file.path]));
++      const next = files.find((path) => path > seen.path) ?? files[0];
++
++      onAdvance(repo, next === undefined ? undefined : { ...seen, path: next });
++      if (next === undefined) {
++        onChanges();
++      }
++    } finally {
++      setMarking(false);
++    }
++  }
++
+ 
+   const setReader = useCallback((value: { refresh(): Promise<void> } | undefined) => {
+     reader.current = value;
+@@ -165,6 +203,7 @@ export function DiffPageView({
+         <DiffView
+           {...{ deviceId, workspaceId }}
+           onReader={setReader}
++          onShown={setShown}
+           active={active && repo?.available === true && repo.discovered}
+           discovery={repositories.read}
+           resource={resource}
+@@ -210,6 +249,18 @@ export function DiffPageView({
+           onChanges={onChanges}
+         />
+       </div>
++      {seen && repo?.available && shown?.seenTree && (
++        <div className="flex shrink-0 justify-end border-t border-border bg-background p-2">
++          <Button
++            className="max-desk:min-h-11 max-desk:w-full"
++            disabled={marking || !active}
++            onClick={() => void markSeen(repo, shown.seenTree!)}
++          >
++            <Check />
++            {t(($) => $.git.markSeenNext)}
++          </Button>
++        </div>
++      )}
+       {!repo?.available && (
+         <div className="p-4 text-sm text-muted-foreground">{unavailableMessage}</div>
+       )}
+diff --git a/packages/web/src/workspace/use-work-pages.ts b/packages/web/src/workspace/use-work-pages.ts
+index c793047..e3390e0 100644
+--- a/packages/web/src/workspace/use-work-pages.ts
++++ b/packages/web/src/workspace/use-work-pages.ts
+@@ -33,6 +33,7 @@ export function useWorkPages(
+   select: (page: WorkPage, options?: NavigationOptions) => void;
+   close: (page: WorkPage) => void;
+   openDiff: (repo: Repo, diff: DiffTarget) => void;
++  advanceDiff(page: WorkPage, repo: Repo, next: DiffTarget | undefined): void;
+   resolvePath: (pageId: string, from: string, to: string) => void;
+   closingComment: WorkPage | undefined;
+   cancelCommentClose(): void;
+@@ -204,6 +205,27 @@ export function useWorkPages(
+     navigateWorkspace(target, "git", { repo: repo.id, search: undefined });
+   }
+ 
++  /** Reading on: the finished diff gives its place to the next one instead of piling up tabs. */
++  function advanceDiff(page: WorkPage, repo: Repo, next: DiffTarget | undefined): void {
++    const closed = closePage(state, page.id);
++
++    if (!next) {
++      applyPageClose(closed);
++
++      return;
++    }
++
++    setState(
++      openPage(closed, {
++        kind: "diff",
++        id: diffPageId(repo.id, next),
++        repoId: repo.id,
++        repoPath: repo.path,
++        target: next,
++      }),
++    );
++  }
++
+   function resolvePath(pageId: string, from: string, to: string) {
+     setState((old) => ({
+       ...old,
+@@ -222,6 +244,7 @@ export function useWorkPages(
+     select,
+     close,
+     openDiff,
++    advanceDiff,
+     resolvePath,
+     closingComment: state.items.find((page) => page.id === state.closingComment),
+     cancelCommentClose(): void {
+diff --git a/packages/web/src/workspace/workspace.tsx b/packages/web/src/workspace/workspace.tsx
+index 654d18e..1194e6b 100644
+--- a/packages/web/src/workspace/workspace.tsx
++++ b/packages/web/src/workspace/workspace.tsx
+@@ -631,6 +631,7 @@ export function Workspace({
+               pages.openDiff(repo, diff);
+               revealWorkPages();
+             }}
++            onAdvance={(repo, next) => pages.advanceDiff(pages.activePage!, repo, next)}
+             onChanges={() => {
+               if (focusMode.active) {
+                 focusMode.exit();

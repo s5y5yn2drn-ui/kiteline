@@ -16,5 +16,30 @@
 
 ## 证据日志
 
+- 【环境更正，主 agent 2026-12-24 通知】容器变量 `CLAUDE_CODE_DISABLE_TERMINAL_TITLE` 会让 Claude Code 不上报 OSC 7501，`terminal wait --state` 因此永远等不到。我的实验台从第一次启动起就经 `cleanrun` 清掉全部 `CLAUDE_CODE_*`（已查 /proc/<pid>/environ 核实），到此为止没有受影响的旧数据，无需重跑。以后每次重启实验台都要复核。
+
 - 【实测】在清掉容器环境变量后，Claude Code 2.1.357 原生发出 OSC 7501：信任目录时 `state=blocked kind=permission msg="trust this folder"`，进入输入框后 `state=idle app=claude-code`。STATE.md 初始判断 6（programStatus 为 null）是本容器环境变量造成的假象。
 - 【实测】Claude Code 2.1.357 默认权限模式是 auto，不再逐条弹权限；仍在 alternate screen。
+- 【实测】OSC 7501 的 `msg` 带有完整问题和选项：Claude 调用自带提问工具时上报 `blocked/question`，`msg="answer: Which fix do you prefer … (Integer cents (Recommended) · toFixed at the end)"`。也就是说“agent 向人提问”的**出方向**已经有跨厂商标准，Kiteline 也已收到；缺的只是**入方向**（在手机上怎么答得舒服）。
+- 【实测】`terminal send` + `terminal wait --state … --after` 在真实 Claude Code 上从派发到 done 工作正常。
+- 【他人说法】areweosc7501yet.com（2026-12-24 读）：Claude Code、Codex(rust-v0.163.0)、Amp、Crush、Droid、Copilot CLI、goose、Grok Build、Kimi Code、opencode 2 等二十多家已发布支持；Gemini CLI 关闭了 PR；opencode 1.x 不支持。协议单向，终端不回传答案。
+- 【源码】Orca 编排子系统（b600a6b6a31）：路径含 orchestration 的产品代码 161,019 行，测试 82,168 行，是整个 Kiteline 源码的两倍。8 个月 1070 个相关提交，SQLite schema 走到 v38。
+- 【源码】Orca 的方向反转（a1f7f976710，2026-10-30）：从 `check --wait` 阻塞长轮询加心跳，改为“协调者结束回合，Orca 唤醒它”；同时删除了 worker 心跳。`ask` 也从阻塞命令改成“ask 之后结束回合，答案作为新消息到达”。
+- 【源码】Ovis 2026-12-19 引入 FAP 后台 worker（#7100，+4193 行），12-21 整体退役（#7330，删 21,803 行），改为“通过人看得见的原生终端派工”。12-22 又加了 Collie 提问卡（#7538）：答案由 Ovis **打字进原会话作为下一条消息**，不是阻塞命令；提交说明写着没有那句提示时 Claude 两次实跑都用了自带提问工具。
+- 【源码】hapi `waitForReply`/`replyVia: hub`（2026-11-09 至 12-06）：调用方结束回合，同伴的回复作为新消息投回；明确“一次一个目标，没有广播”。
+- 【源码】Codex 0.180 `request_user_input_async`：提问立即返回 `{"accepted":true}`，不阻塞，答案以后作为用户消息到达。`exec_command` 默认 10 秒让出，后台终端轮询上限 `background_terminal_max_timeout=300000`；源码里没有“后台终端结束后唤醒模型”的路径。
+- 【源码】Gemini CLI 0.74.1：shell 无输出 300 秒即杀；后台完成默认行为 `silent`（不注入模型）。opencode 1.19.6：bash 默认 120 秒，核心上限 600 秒。
+
+### 发现 1：“发送”在一半的 CLI 上没有真的发出去【实测 + 源码】
+
+- 现象：`terminal send --text X --enter`（guide 里唯一示范的写法）在 Codex 0.180.0 上 0/8 提交，在 Gemini CLI 0.74.1 短文本 0/4；文字留在输入框里，CLI 却回报 `Input handled`。`--paste X --enter` 在 Gemini 上 0/12。**网页撰写框的“发送”在 Gemini 上 0/3**（Pixel 7 模拟，非真机），Codex 3/3、opencode 3/3。Claude 与 opencode 两种写法都正常。
+- 原因：TUI 把紧跟粘贴的回车当作粘贴内容。Codex `PASTE_ENTER_SUPPRESS_WINDOW = 120ms`（tui/src/bottom_pane/paste_burst.rs），Gemini 在非 kitty 终端粘贴后 40 ms 内屏蔽提交。Kiteline 的 recorder 在 `packages/terminal-recorder/src/input.ts:398-408` 连续注入正文与回车，没有间隔。
+- 修复原型：回车前若距上次粘贴不足 150 ms 就等到 150 ms，13 行。同一矩阵下 `--paste --enter` 变为 36/36（三家 × 短、长、多行）。`--text` 仍不可靠（长文本会触发 Codex 的突发粘贴判定），所以 guide 应改用 `--paste`，或让 `--text … --enter` 直接走粘贴。
+- 测法：`scratchpad/collab/submit2.mjs`、`compose.mjs`；三家 CLI 是真实 TUI，**模型端点是脚本假端点**（沿用 attention 的 fakemodel.py），以端点收到请求为准。补丁在 scratchpad `collab/kl-src`，另起一套实验台（端口 8141）验证。
+- 局限：没有测 Windows（ConPTY 逐键读取，Orca 为此单独加了等待）、macOS、以及登录后的真实 Codex。
+
+### 发现 2：协调者会“答应等，然后没有在等”【实测，4/4】
+
+真实交互式 Claude（haiku）当协调者，按现有 guide 派一个 worker，worker 需要人做一个产品决定。脚本扮演的人 30 秒后在 worker 终端里回答。四次全部：协调者看到 `blocked` 后告诉用户“去那个终端回答，我会继续等”，随即结束回合，**没有留下任何等待**。worker 完成后协调者一直不醒，评审和结论从未发生。人必须再回去戳它一次。数据：`scratchpad/collab/runs/live-dec-guide-{1..4}`。
+
+这正是 Orca v3、hapi waitForReply、`ovis sdk follow` 三家在 2026-10 到 12 月各自花大力气解决的同一个问题：**唤醒**。
