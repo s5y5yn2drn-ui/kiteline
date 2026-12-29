@@ -1,36 +1,46 @@
-# Kiteline
+<p align="center"><img src="packages/web/public/icons/icon.svg" width="72" alt=""></p>
 
-[中文](README.md)
+<h1 align="center">Kiteline</h1>
 
-Kiteline is a self-hosted workbench for coding agents. Claude Code, Codex, and other command-line tools run with their native TUIs on your own machines. Manage multiple machines and projects from your browser, and continue the same terminal session on desktop, phone, or the remote CLI.
+<h3 align="center">One workbench for the coding agents on all your machines</h3>
+
+<p align="center"><a href="#get-started">Get Started</a> · <a href="#documentation">Documentation</a> · <a href="README.md">中文</a></p>
 
 <p align="center">
-  <a href="docs/assets/readme-desktop.png"><img src="docs/assets/readme-desktop.png" width="820" alt="Desktop: reviewing a multi-file Git diff with a comment on a line, Claude Code waiting for an answer in the terminal, the file tree, and the open bell list showing sessions across projects that are waiting, done or have sent a notice"></a>
+  Kiteline is a self-hosted workbench for coding agents.<br>
+  Claude Code, Codex, and other command-line tools run on your own machines, and you manage them all from a browser on your desktop or phone.
+</p>
+
+<p align="center">
+  <a href="docs/assets/readme-desktop.png"><img src="docs/assets/readme-desktop.png" width="820" alt="Desktop"></a>
 </p>
 
 <table align="center">
   <tr>
     <td nowrap>
-      <a href="docs/assets/readme-mobile-terminal.png"><img src="docs/assets/readme-mobile-terminal.png" width="260" alt="Continuing the same Claude Code session on a phone: after the question is answered, Claude has made the commit"></a>
-      <a href="docs/assets/readme-mobile-git.png"><img src="docs/assets/readme-mobile-git.png" width="260" alt="Git history with a branch graph on a phone, with the new commit at the top"></a>
-      <a href="docs/assets/readme-mobile-files.png"><img src="docs/assets/readme-mobile-files.png" width="260" alt="Preview of the same project's README.md on a phone"></a>
+      <a href="docs/assets/readme-mobile-terminal.png"><img src="docs/assets/readme-mobile-terminal.png" width="260" alt="Phone: terminal"></a>
+      <a href="docs/assets/readme-mobile-git.png"><img src="docs/assets/readme-mobile-git.png" width="260" alt="Phone: Git"></a>
+      <a href="docs/assets/readme-mobile-files.png"><img src="docs/assets/readme-mobile-files.png" width="260" alt="Phone: files"></a>
     </td>
   </tr>
 </table>
 
-- **Native TUIs**: agents run in real terminals, preserving their original interfaces and interactions and using each machine's existing toolchain and environment.
-- **Devices and workspaces**: connect Linux, Windows, and macOS machines and switch between project workspaces. Sessions keep running as you move between desktop and phone.
-- **Reminders**: the bell lists programs that report waiting, an error, or completion on any of your machines, along with ordinary notifications. Click one to return to its terminal. You can also turn on system notifications.
-- **Review and Git**: read multi-file diffs on one page, comment on lines of code, and take the comments back to the terminal for your agent. You can also stage, commit, manage branches, pull, and push.
-- **Terminals and files**: group and split terminals, search, edit, and transfer files, and preview images, Markdown, and HTML.
-- **Command line**: run `kiteline here` in a project directory on a connected machine, then pick up the session in the browser or on your phone. You can also attach to remote sessions from your local terminal, or use short commands to operate terminals and transfer files.
-- **Agent collaboration**: let a coding agent follow the built-in guide to start, check, and coordinate agents in other terminals. [Setup and permissions](docs/guide/cli.en.md#working-with-coding-agents)
-- **Development previews**: access Web services on your machines from the browser, with WebSocket and hot reload support.
-- **Scheduled tasks**: run scripts or agents on a cron schedule with a record of each run. Agents can also create scheduled tasks themselves.
+## Features
+
+- **Native TUIs**: agents run in real terminals, with their original interfaces and your existing toolchain and environment.
+- **Continuity across devices**: connect Linux, macOS, and Windows machines, and move the same session between desktop, phone, and command line.
+- **Reminders in one place**: see which sessions on any machine are waiting, failed, or done, and open the terminal with a click.
+- **Review and Git**: review multi-file diffs on one page, take line comments back to the terminal, then commit, branch, and push.
+- **Files and development previews**: search, edit, and transfer files, and open Web services running on your machines, with hot reload.
+- **Collaboration and automation**: agents can [coordinate agents in other terminals](docs/guide/cli.en.md#working-with-coding-agents) or run on a [cron schedule](docs/guide/scheduled-tasks.en.md).
 
 ## Get Started
 
-Kiteline is for one developer. Use a Linux host with Docker for the server. On each development machine, install Git 2.25+, the shells your projects need, and a coding CLI you have signed in to. Use a browser based on Chromium 111 or later; iPhones also work. [System requirements](docs/guide/devices.en.md#supported-systems-and-prerequisites)
+Kiteline is for one developer. Before you start, prepare:
+
+- **Server**: a Linux host with Docker.
+- **Development machines**: Git 2.25+, the shells your projects need, and a coding CLI you have signed in to. See [system requirements](docs/guide/devices.en.md#supported-systems-and-prerequisites).
+- **Browser**: Chromium 111 or later; iPhones also work.
 
 ```sh
 mkdir kiteline && cd kiteline
