@@ -5,15 +5,15 @@
 Kiteline is a self-hosted workbench for coding agents. Claude Code, Codex, and other command-line tools run with their native TUIs on your own machines. Manage multiple machines and projects from your browser, and continue the same terminal session on desktop, phone, or the remote CLI.
 
 <p align="center">
-  <a href="docs/assets/readme-desktop.png"><img src="docs/assets/readme-desktop.png" width="820" alt="Desktop: vertically split Codex and Checks, a short Git diff with additions and deletions, multiple work pages, the file tree, a status popover showing Codex Done in green, OpenCode Review Running in blue and OpenCode Docs Idle, and a notification badge for Media kit"></a>
+  <a href="docs/assets/readme-desktop.png"><img src="docs/assets/readme-desktop.png" width="820" alt="Desktop: reviewing a multi-file Git diff with a comment on a line, Claude Code waiting for an answer in the terminal, the file tree, and the open bell list showing sessions across projects that are waiting, done or have sent a notice"></a>
 </p>
 
 <table align="center">
   <tr>
     <td nowrap>
-      <a href="docs/assets/readme-mobile-terminal.png"><img src="docs/assets/readme-mobile-terminal.png" width="260" alt="Continuing the same Codex session on a phone, with the native mobile terminal toolbar and a header count of 2 sessions needing attention"></a>
-      <a href="docs/assets/readme-mobile-files.png"><img src="docs/assets/readme-mobile-files.png" width="260" alt="Native Markdown preview of the project README.md on a phone, with a header count of 2 sessions needing attention"></a>
-      <a href="docs/assets/readme-mobile-git.png"><img src="docs/assets/readme-mobile-git.png" width="260" alt="The mobile Git Changes panel showing unstaged and staged changes, with the count of 2 sessions needing attention visible on the left"></a>
+      <a href="docs/assets/readme-mobile-terminal.png"><img src="docs/assets/readme-mobile-terminal.png" width="260" alt="Continuing the same Claude Code session on a phone: after the question is answered, Claude has made the commit"></a>
+      <a href="docs/assets/readme-mobile-git.png"><img src="docs/assets/readme-mobile-git.png" width="260" alt="Git history with a branch graph on a phone, with the new commit at the top"></a>
+      <a href="docs/assets/readme-mobile-files.png"><img src="docs/assets/readme-mobile-files.png" width="260" alt="Preview of the same project's README.md on a phone"></a>
     </td>
   </tr>
 </table>
