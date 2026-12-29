@@ -20,15 +20,17 @@ Kiteline is a self-hosted workbench for coding agents. Claude Code, Codex, and o
 
 - **Native TUIs**: agents run in real terminals, preserving their original interfaces and interactions and using each machine's existing toolchain and environment.
 - **Devices and workspaces**: connect Linux, Windows, and macOS machines and switch between project workspaces. Sessions keep running as you move between desktop and phone.
-- **Remote CLI**: attach to the same session from your local terminal, or use short commands to send input, inspect output, and upload or download files.
-- **Terminal notifications**: see notifications and waiting reports sent by programs in the workspace list, and return to the source terminal with a click.
-- **Terminals, files, and Git**: group and split terminals, edit files, preview images and Markdown/HTML drafts, and inspect Git changes while agent sessions keep running.
+- **Reminders**: the bell lists programs that report waiting, an error, or completion on any of your machines, along with ordinary notifications. Click one to return to its terminal. You can also turn on system notifications.
+- **Review and Git**: read multi-file diffs on one page, comment on lines of code, and take the comments back to the terminal for your agent. You can also stage, commit, manage branches, pull, and push.
+- **Terminals and files**: group and split terminals, search, edit, and transfer files, and preview images, Markdown, and HTML.
+- **Command line**: run `kiteline here` in a project directory on a connected machine, then pick up the session in the browser or on your phone. You can also attach to remote sessions from your local terminal, or use short commands to operate terminals and transfer files.
+- **Agent collaboration**: let a coding agent follow the built-in guide to start, check, and coordinate agents in other terminals. [Setup and permissions](docs/guide/cli.en.md#working-with-coding-agents)
 - **Development previews**: access Web services on your machines from the browser, with WebSocket and hot reload support.
 - **Scheduled tasks**: run scripts or agents on a cron schedule with a record of each run. Agents can also create scheduled tasks themselves.
 
 ## Get Started
 
-Kiteline is for one developer. Use a Linux host with Docker for the server. On each development machine, install Git 2.25+, the shells your projects need, and a coding CLI you have signed in to. [System requirements](docs/guide/devices.en.md#supported-systems-and-prerequisites)
+Kiteline is for one developer. Use a Linux host with Docker for the server. On each development machine, install Git 2.25+, the shells your projects need, and a coding CLI you have signed in to. Use a browser based on Chromium 111 or later; iPhones also work. [System requirements](docs/guide/devices.en.md#supported-systems-and-prerequisites)
 
 ```sh
 mkdir kiteline && cd kiteline
@@ -45,7 +47,7 @@ The install command runs the agent in the foreground. For continued use, configu
 
 ## Documentation
 
-[Workbench](docs/guide/usage.en.md) · [Device maintenance](docs/guide/devices.en.md) · [Scheduled tasks](docs/guide/scheduled-tasks.en.md) · [Remote CLI](docs/guide/cli.en.md) · [Commands and configuration](docs/guide/reference.en.md) · [Development docs (Chinese)](docs/README.md)
+[Deployment and upgrades](docs/guide/server.en.md) · [Workbench](docs/guide/usage.en.md) · [Device maintenance](docs/guide/devices.en.md) · [Scheduled tasks](docs/guide/scheduled-tasks.en.md) · [Remote CLI](docs/guide/cli.en.md) · [Commands and configuration](docs/guide/reference.en.md) · [Development docs (Chinese)](docs/README.md)
 
 ## License
 

@@ -20,15 +20,17 @@ Kiteline 是一个自托管的 coding agent 工作台。Claude Code、Codex 等�
 
 - **原生 TUI**：agent 运行在真实终端中，保留其原有界面与交互，沿用设备已有的工具链与环境。
 - **多设备与工作区**：接入 Linux、Windows 和 macOS 设备，按项目切换工作区；切换电脑或手机时，会话继续运行。
-- **远程 CLI**：在本机终端接续同一个会话，也可用短命令发送输入、查看输出和上传下载文件。
-- **终端通知**：在工作区列表查看程序主动发出的通知与等待报告，点击来源回到对应终端。
-- **终端、文件与 Git**：终端分组和分屏，编辑文件、预览图片与 Markdown/HTML 草稿，查看 Git 改动；agent 会话保持运行。
+- **提醒**：铃铛名单汇总所有设备上程序报告的等待、出错和完成，以及普通通知，点击回到对应终端；也可开启系统通知。
+- **审阅与 Git**：连续查看多文件 diff，在代码行上写意见，带回终端交给 agent；也可暂存、提交、管理分支、拉取和推送。
+- **终端与文件**：终端分组和分屏；搜索、编辑和传输文件，预览图片、Markdown 和 HTML。
+- **命令行接续**：在已接入设备的项目目录运行 `kiteline here`，本机开的会话可在网页或手机上接手；也可从本机终端接续远程会话，或用短命令操作终端和传输文件。
+- **agent 协作**：让 coding agent 按内置指南启动、查看和协调其他终端里的 agent。[启用方法与权限](docs/guide/cli.md#与-coding-agent-协作)
 - **开发预览**：在浏览器中访问设备上的 Web 服务，支持 WebSocket 与热更新。
 - **定时任务**：按 cron 计划在设备上运行脚本或 agent，并保留运行记录；agent 也可自行创建任务。
 
 ## 开始使用
 
-Kiteline 面向个人使用。准备一台安装了 Docker 的 Linux 主机部署 server；开发设备需安装 Git 2.25+、所需 Shell，以及已登录的 coding CLI。[系统要求](docs/guide/devices.md#支持的系统与准备)
+Kiteline 面向个人使用。准备一台安装了 Docker 的 Linux 主机部署 server；开发设备需安装 Git 2.25+、所需 Shell，以及已登录的 coding CLI。浏览器使用 Chromium 111 或更高版本，iPhone 也可使用。[系统要求](docs/guide/devices.md#支持的系统与准备)
 
 ```sh
 mkdir kiteline && cd kiteline
@@ -45,7 +47,7 @@ docker compose logs server
 
 ## 文档
 
-[工作台使用](docs/guide/usage.md) · [设备维护](docs/guide/devices.md) · [定时任务](docs/guide/scheduled-tasks.md) · [远程 CLI](docs/guide/cli.md) · [命令与配置](docs/guide/reference.md) · [开发文档](docs/README.md)
+[部署与升级](docs/guide/server.md) · [工作台使用](docs/guide/usage.md) · [设备维护](docs/guide/devices.md) · [定时任务](docs/guide/scheduled-tasks.md) · [远程 CLI](docs/guide/cli.md) · [命令与配置](docs/guide/reference.md) · [开发文档](docs/README.md)
 
 ## 许可证
 
