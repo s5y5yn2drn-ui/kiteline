@@ -1,19 +1,41 @@
-<p align="center"><img src="packages/web/public/icons/icon.svg" width="72" alt=""></p>
+<p align="center"><img src="docs/assets/icon.svg" width="72" alt=""></p>
 
 <h1 align="center">Kiteline</h1>
 
-<h3 align="center">One workbench for the coding agents on all your machines</h3>
+<h3 align="center">One workbench for your coding agents, in their native TUIs, on every device</h3>
 
 <p align="center"><a href="#get-started">Get Started</a> · <a href="#documentation">Documentation</a> · <a href="README.md">中文</a></p>
 
-<p align="center">
-  Kiteline is a self-hosted workbench for coding agents.<br>
-  Claude Code, Codex, and other command-line tools run on your own machines, and you manage them all from a browser on your desktop or phone.
-</p>
+<table align="center">
+  <tr>
+    <td width="50%" valign="top">
+      <b>The TUI is the UI</b><br>
+      Run any command-line agent in its own interface, with no adapter to wait for.
+    </td>
+    <td width="50%" valign="top">
+      <b>Non-intrusive</b><br>
+      Kiteline keeps its hands off your environment: no hooks, skills, or MCP servers, and no changes to agent configuration.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <b>Agent collaboration</b><br>
+      An agent can use terminals on your other devices just like you do, and direct other agents too.
+    </td>
+    <td width="50%" valign="top">
+      <b>Self-hosted</b><br>
+      Browsers and devices connect directly to the server you deploy, with no vendor relay and no telemetry.
+    </td>
+  </tr>
+</table>
 
 <p align="center">
   <a href="docs/assets/readme-desktop.png"><img src="docs/assets/readme-desktop.png" width="820" alt="Desktop"></a>
 </p>
+
+## Keep Working Away from Your Desk
+
+Sessions keep running after you close the page. Pick up the same session on another computer, on your phone, or from the command line.
 
 <table align="center">
   <tr>
@@ -25,21 +47,17 @@
   </tr>
 </table>
 
-## Features
-
-- **Native TUIs**: agents run in real terminals, with their original interfaces and your existing toolchain and environment.
-- **Continuity across devices**: connect Linux, macOS, and Windows machines, and move the same session between desktop, phone, and command line.
 - **Reminders in one place**: see which sessions on any machine are waiting, failed, done, or still running, and open the terminal with a click.
 - **Review and Git**: review multi-file diffs on one page, with uncommitted changes updating automatically. Take line comments back to the terminal, then commit, branch, and push.
 - **Files and development previews**: search, edit, and transfer files, and open Web services running on your machines, with hot reload.
-- **Collaboration and automation**: agents can [coordinate agents in other terminals](docs/guide/cli.en.md#working-with-coding-agents) or run on a [cron schedule](docs/guide/scheduled-tasks.en.md).
+- **Scheduled tasks**: run agents or scripts on your machines on a [cron schedule](docs/guide/scheduled-tasks.en.md), with a history of past runs.
 
 ## Get Started
 
 Kiteline is for one developer. Before you start, prepare:
 
 - **Server**: a Linux host with Docker.
-- **Development machines**: Git 2.25+, the shells your projects need, and a coding CLI you have signed in to. See [system requirements](docs/guide/devices.en.md#supported-systems-and-prerequisites).
+- **Development machines**: Linux, macOS, or Windows, with Git 2.25+, the shells your projects need, and a coding CLI you have signed in to. See [system requirements](docs/guide/devices.en.md#supported-systems-and-prerequisites).
 - **Browser**: a recent version. Chromium-based browsers such as Chrome and Edge must be version 111 or later.
 
 ```sh
