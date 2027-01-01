@@ -29,8 +29,8 @@
 
 - **Native TUIs**: agents run in real terminals, with their original interfaces and your existing toolchain and environment.
 - **Continuity across devices**: connect Linux, macOS, and Windows machines, and move the same session between desktop, phone, and command line.
-- **Reminders in one place**: see which sessions on any machine are waiting, failed, or done, and open the terminal with a click.
-- **Review and Git**: review multi-file diffs on one page, take line comments back to the terminal, then commit, branch, and push.
+- **Reminders in one place**: see which sessions on any machine are waiting, failed, done, or still running, and open the terminal with a click.
+- **Review and Git**: review multi-file diffs on one page, with uncommitted changes updating automatically. Take line comments back to the terminal, then commit, branch, and push.
 - **Files and development previews**: search, edit, and transfer files, and open Web services running on your machines, with hot reload.
 - **Collaboration and automation**: agents can [coordinate agents in other terminals](docs/guide/cli.en.md#working-with-coding-agents) or run on a [cron schedule](docs/guide/scheduled-tasks.en.md).
 
@@ -40,7 +40,7 @@ Kiteline is for one developer. Before you start, prepare:
 
 - **Server**: a Linux host with Docker.
 - **Development machines**: Git 2.25+, the shells your projects need, and a coding CLI you have signed in to. See [system requirements](docs/guide/devices.en.md#supported-systems-and-prerequisites).
-- **Browser**: Chromium 111 or later; iPhones also work.
+- **Browser**: a recent version. Chromium-based browsers such as Chrome and Edge must be version 111 or later.
 
 ```sh
 mkdir kiteline && cd kiteline
